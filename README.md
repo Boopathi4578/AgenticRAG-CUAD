@@ -12,8 +12,10 @@ An Agentic RAG application using **Pydantic AI**, **Langfuse**, **OpenAI**, and 
 | LLM / Embeddings | OpenAI `gpt-4o-mini` + `text-embedding-3-small` |
 | Vector Database | PostgreSQL + `pgvector` (HNSW index) |
 | Observability | [Langfuse v4](https://langfuse.com/) (`@observe`, traces, LLM spans) |
+| Evals | [Langfuse Datasets & Experiments](https://langfuse.com/docs/evaluation/experiments/overview) (`run_experiment`, scores) |
 | Frontend | Streamlit |
 | DB Migrations | Alembic |
+| Python | 3.13 (pinned in `.python-version`; 3.15 is not supported yet) |
 | Package Manager | [uv](https://docs.astral.sh/uv/) |
 
 ---
@@ -43,11 +45,12 @@ An Agentic RAG application using **Pydantic AI**, **Langfuse**, **OpenAI**, and 
 │   └── tracing.py              # Langfuse singleton config & @observe re-exports
 ├── evals/
 │   ├── cuad_loader.py          # CUAD JSON loader + multi-signal relevance labelling
-│   ├── retrieval_cases.py      # Retrieval Dataset builder (oracle benchmark)
-│   ├── answer_cases.py         # Answer Dataset builder (41 NL question templates)
+│   ├── retrieval_cases.py      # Retrieval eval items (oracle benchmark)
+│   ├── answer_cases.py         # Answer eval items (41 NL question templates)
+│   ├── langfuse_datasets.py    # Upserts eval items into Langfuse Datasets
 │   ├── metrics.py              # Recall@K, Precision@K, MRR, nDCG (pure Python)
-│   ├── answer_evaluators.py    # LLM judge (QualityJudge via gpt-4o-mini)
-│   ├── run_eval.py             # CLI eval runner (--mode retrieval|answer|all)
+│   ├── answer_evaluators.py    # LLM judge (quality_judge via gpt-4o-mini)
+│   ├── run_eval.py             # Langfuse experiment runner (--mode retrieval|answer|all)
 │   └── results/                # Timestamped JSON eval snapshots
 └── data/
     ├── contracts/              # Raw CUAD contract .txt files (from data_collect.py)
@@ -233,7 +236,7 @@ make eval-full        # Full benchmark: retrieval + answer
 | Correctness | LLM judge (gpt-4o-mini) | > 0.65 |
 | Faithfulness | LLM judge (gpt-4o-mini) | > 0.80 |
 
-Results are saved to `evals/results/YYYY-MM-DD_HH-MM_{mode}.json` and optionally uploaded to Logfire Experiments.
+Each run is recorded in Langfuse as a dataset run (Datasets → `cuad-retrieval` / `cuad-answer` → Runs) with every metric as a score, and saved to `evals/results/{mode}-YYYY-MM-DD_HH-MM-SS.json`. Add `--no-langfuse` to run locally only.
 
 ---
 

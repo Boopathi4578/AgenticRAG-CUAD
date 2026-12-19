@@ -3,10 +3,15 @@
 Design
 ──────
   • ONE OpenAI structured-output call per case  (not two separate calls)
-  • Returns a dict{"correctness": bool, "faithfulness": bool} — pydantic_evals
-    creates two separate metrics in the report from a dict return value
+  • Returns two Langfuse `Evaluation`s — "correctness" and "faithfulness",
+    each 1.0 or 0.0 — which Langfuse stores as two scores on the item's trace.
+    The judge's reasoning is attached as the score comment, so it is visible
+    when hovering the score in the Langfuse UI.
   • Model: gpt-4o-mini (cheap, reliable for binary boolean rubrics)
-  • Logfire span wraps every judge call for full observability
+  • run_experiment already wraps every evaluator in a Langfuse "evaluator"
+    observation named after the function. The OpenAI client comes from
+    `langfuse.openai`, so the judge prompt, response, token usage and cost
+    appear as a "quality_judge_llm" generation nested under it.
 
 Rubric philosophy
 ─────────────────
@@ -19,35 +24,20 @@ Rubric philosophy
     context.  Even one hallucinated fact → False.
     If no context was retrieved, faithfulness is always False.
 
-Output type
+Task output
 ───────────
-  AnswerOutput is defined here (not in answer_cases.py) because it is the
-  return type of the task function, and the evaluator needs it for typing.
-  run_eval.py imports it from here.
+  The answer task in run_eval.py returns a dict:
+    {"answer_text": <agent answer>, "retrieved_context": <retrieve_contracts results>}
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Dict
+from typing import Any, Dict, List, Optional
 
-import logfire
-from openai import AsyncOpenAI
+from langfuse import Evaluation
+from langfuse.openai import AsyncOpenAI
 from pydantic import BaseModel
-from pydantic_evals.evaluators import Evaluator, EvaluatorContext
 
-from evals.answer_cases import AnswerInput
-
-# ---------------------------------------------------------------------------
-# Output type (returned by the answer task function in run_eval.py)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class AnswerOutput:
-    """Output of the answer task function passed to the evaluator by pydantic_evals."""
-
-    answer_text: str         # the agent's final synthesised answer
-    retrieved_context: str   # concatenated text from all retrieve_contracts tool results
+JUDGE_MODEL = "gpt-4o-mini"
 
 
 # ---------------------------------------------------------------------------
@@ -132,63 +122,61 @@ class JudgeVerdict(BaseModel):
 # Evaluator
 # ---------------------------------------------------------------------------
 
+_client: Optional[AsyncOpenAI] = None
 
-@dataclass
-class QualityJudge(Evaluator[AnswerInput, AnswerOutput]):
-    """Single structured LLM call evaluating correctness + faithfulness.
 
-    Returns a dict so pydantic_evals creates two separate metric columns:
-      {"correctness": bool, "faithfulness": bool}
-    """
+def _openai() -> AsyncOpenAI:
+    global _client
+    if _client is None:
+        _client = AsyncOpenAI()
+    return _client
 
-    model: str = "gpt-4o-mini"
 
-    async def evaluate(
-        self,
-        ctx: EvaluatorContext[AnswerInput, AnswerOutput],
-    ) -> Dict[str, bool]:
-        inp = ctx.inputs
-        out = ctx.output
+async def quality_judge(
+    *,
+    input: Dict[str, Any],
+    output: Optional[Dict[str, Any]],
+    expected_output: Optional[Dict[str, Any]],
+    metadata: Optional[Dict[str, Any]] = None,
+    **kwargs: Any,
+) -> List[Evaluation]:
+    """Langfuse item-level evaluator: one LLM call → correctness + faithfulness."""
+    # Guard: task function failed to produce output
+    if not output:
+        return [
+            Evaluation(name="correctness", value=0.0, comment="No task output"),
+            Evaluation(name="faithfulness", value=0.0, comment="No task output"),
+        ]
 
-        # Guard: task function failed to produce output
-        if out is None:
-            return {"correctness": False, "faithfulness": False}
+    user_msg = _USER_TEMPLATE.format(
+        question=input["question"],
+        expected_answer=(expected_output or {}).get("gold_text", ""),
+        system_answer=output.get("answer_text", ""),
+        retrieved_context=output.get("retrieved_context") or "(none retrieved)",
+    )
 
-        with logfire.span(
-            "quality_judge",
-            model=self.model,
-            category=inp.category,
-            doc=inp.document_name[:50],
-        ):
-            client = AsyncOpenAI()
-            user_msg = _USER_TEMPLATE.format(
-                question=inp.question,
-                expected_answer=inp.gold_text,
-                system_answer=out.answer_text,
-                retrieved_context=out.retrieved_context or "(none retrieved)",
-            )
+    response = await _openai().beta.chat.completions.parse(
+        model=JUDGE_MODEL,
+        messages=[
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": user_msg},
+        ],
+        response_format=JudgeVerdict,
+        temperature=0,
+        name="quality_judge_llm",
+        metadata={"category": input.get("category")},
+    )
+    verdict: JudgeVerdict = response.choices[0].message.parsed
 
-            response = await client.beta.chat.completions.parse(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": _SYSTEM_PROMPT},
-                    {"role": "user", "content": user_msg},
-                ],
-                response_format=JudgeVerdict,
-                temperature=0,
-            )
-            verdict: JudgeVerdict = response.choices[0].message.parsed
-
-        logfire.info(
-            "Judge: correctness={c}, faithfulness={f} | category={cat}",
-            c=verdict.correctness,
-            f=verdict.faithfulness,
-            cat=inp.category,
-            correctness_reason=verdict.correctness_reason,
-            faithfulness_reason=verdict.faithfulness_reason,
-        )
-
-        return {
-            "correctness": verdict.correctness,
-            "faithfulness": verdict.faithfulness,
-        }
+    return [
+        Evaluation(
+            name="correctness",
+            value=1.0 if verdict.correctness else 0.0,
+            comment=verdict.correctness_reason,
+        ),
+        Evaluation(
+            name="faithfulness",
+            value=1.0 if verdict.faithfulness else 0.0,
+            comment=verdict.faithfulness_reason,
+        ),
+    ]

@@ -4,7 +4,8 @@ Evaluation design — Oracle / Evidence Retrieval Benchmark
 ──────────────────────────────────────────────────────────
 Query     = annotation text (the gold clause span verbatim)
 Category  = annotation category (passed as metadata filter to the retrieval tool)
-Ground truth = chunk_ids from the DB whose text overlaps the gold span
+Ground truth = (document_name, chunk_id) pairs from the DB whose text overlaps
+               the gold span (chunk_ids are only unique within a document)
 
 Why gold text as the query?
   This is the hardest meaningful test: if the vector store cannot surface the
@@ -25,11 +26,9 @@ All three signals are checked per chunk; a chunk is "relevant" if ANY signal fir
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from typing import Any, Dict, FrozenSet, List, Optional
 
 import asyncpg
-from pydantic_evals import Case, Dataset
 
 from evals.cuad_loader import (
     Annotation,
@@ -37,33 +36,35 @@ from evals.cuad_loader import (
     load_annotations,
     sample_annotations,
 )
+from evals.langfuse_datasets import EvalItem, make_item_id
 from src.database import database_connect
 
 logger = logging.getLogger("evals.retrieval_cases")
 
 
 # ---------------------------------------------------------------------------
-# Input / output types for the retrieval task
+# Dataset item shape
 # ---------------------------------------------------------------------------
+#
+#   input            {"query": <gold clause text>, "category": <CUAD category>,
+#                     "document_name": <source contract>}
+#   expected_output  {"document_name": <source contract>,
+#                     "relevant_chunk_ids": [<chunk_id>, ...]}
+#
+# chunk_id is numbered per document (every contract has a chunk 0, 1, 2, ...),
+# so a relevant chunk is identified by the (document_name, chunk_id) pair, not
+# by chunk_id alone. metrics.py matches retrieved chunks on that pair.
+#   metadata         {"category", "document_name", "start_char"}
+#
+# K (retrieval depth) is deliberately not part of the item: it is a run
+# setting, recorded in the experiment run's metadata instead, so changing
+# --k does not rewrite the dataset.
 
-
-@dataclass(frozen=True)
-class RetrievalInput:
-    """Input to the retrieval task function passed by pydantic_evals."""
-
-    query: str          # gold annotation text used as the query
-    category: str       # CUAD clause category (used as metadata filter)
-    document_name: str  # source document (carried for analysis; not sent to retrieval)
-    gold_text: str      # alias of query; available to evaluators via ctx.inputs
-    k: int = 8          # number of results to retrieve
-
-
-@dataclass(frozen=True)
-class RelevanceLabels:
-    """Pre-computed ground-truth for a single retrieval case."""
-
-    chunk_ids: FrozenSet[int]  # DB chunk_ids that are relevant to the annotation
-    document_name: str         # carried for debugging / per-document analysis
+DATASET_NAME = "cuad-retrieval"
+DATASET_DESCRIPTION = (
+    "Oracle retrieval benchmark: gold CUAD clause text as the query, "
+    "relevant (document_name, chunk_id) pairs as the expected output."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -166,19 +167,18 @@ def _label_relevant_chunks(
 # ---------------------------------------------------------------------------
 
 
-async def build_retrieval_dataset(
+async def build_retrieval_items(
     categories: Optional[List[str]] = None,
     limit_per_category: int = 50,
-    k: int = 8,
     token_threshold: float = 0.5,
-) -> Dataset:
-    """Build a pydantic_evals Dataset for retrieval evaluation.
+) -> List[EvalItem]:
+    """Build retrieval eval items (Langfuse dataset item shape).
 
     Steps:
       1. Load CUAD annotations and sample up to limit_per_category per category.
       2. Query DB once for ALL chunks, grouped by document name.
       3. For each annotation, label relevant chunk_ids via multi-signal matching.
-      4. Build Case objects and return a ready-to-run Dataset.
+      4. Return one EvalItem per annotation with at least one relevant chunk.
 
     Annotations are skipped (with a warning) when:
       - The document has no chunks in the DB (not yet ingested)
@@ -187,15 +187,8 @@ async def build_retrieval_dataset(
     Args:
         categories:          Optional category filter.
         limit_per_category:  Max annotations per category (default 50).
-        k:                   Retrieval depth K stored on RetrievalInput.
         token_threshold:     Min token overlap to mark a chunk relevant (default 0.5).
-
-    Returns:
-        pydantic_evals Dataset[RetrievalInput, List[Dict], RelevanceLabels]
     """
-    # Import here to avoid circular imports at module level
-    from evals.metrics import MRR, NDCGAtK, PrecisionAtK, RecallAtK  # noqa: PLC0415
-
     # 1. Sample annotations
     data = load_annotations()
     sampled = sample_annotations(
@@ -207,8 +200,9 @@ async def build_retrieval_dataset(
     async with database_connect(False) as pool:
         chunks_by_doc = await _fetch_all_chunks(pool)
 
-    # 3. Build cases
-    cases: List[Case] = []
+    # 3. Build items
+    items: List[EvalItem] = []
+    seen_ids: set[str] = set()
     skipped_no_doc = 0
     skipped_no_match = 0
 
@@ -223,33 +217,35 @@ async def build_retrieval_dataset(
             skipped_no_match += 1
             continue
 
-        # Sanitise case name (pydantic_evals requires unique names)
-        safe_doc = doc_name[:28].replace(" ", "_")
-        safe_cat = ann.category.replace(" ", "_")
-        case_name = f"{safe_doc}__{safe_cat}__{ann.start_char}"
+        item_id = make_item_id(DATASET_NAME, doc_name, ann.category, ann.start_char)
+        if item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
 
-        cases.append(
-            Case(
-                name=case_name,
-                inputs=RetrievalInput(
-                    query=ann.text,
-                    category=ann.category,
-                    document_name=doc_name,
-                    gold_text=ann.text,
-                    k=k,
-                ),
-                expected_output=RelevanceLabels(
-                    chunk_ids=relevant_ids,
-                    document_name=doc_name,
-                ),
-                metadata={"category": ann.category, "doc_name": doc_name},
+        items.append(
+            EvalItem(
+                id=item_id,
+                input={
+                    "query": ann.text,
+                    "category": ann.category,
+                    "document_name": doc_name,
+                },
+                expected_output={
+                    "document_name": doc_name,
+                    "relevant_chunk_ids": sorted(relevant_ids),
+                },
+                metadata={
+                    "category": ann.category,
+                    "document_name": doc_name,
+                    "start_char": ann.start_char,
+                },
             )
         )
 
     logger.info(
-        "Retrieval dataset: %d cases built, %d skipped (no doc in DB), "
+        "Retrieval items: %d built, %d skipped (no doc in DB), "
         "%d skipped (no chunk match)",
-        len(cases),
+        len(items),
         skipped_no_doc,
         skipped_no_match,
     )
@@ -260,13 +256,4 @@ async def build_retrieval_dataset(
             skipped_no_doc,
         )
 
-    return Dataset(
-        name="cuad-retrieval-eval",
-        cases=cases,
-        evaluators=[
-            RecallAtK(k=k),
-            PrecisionAtK(k=k),
-            MRR(k=k),
-            NDCGAtK(k=k),
-        ],
-    )
+    return items

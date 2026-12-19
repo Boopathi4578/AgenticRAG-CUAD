@@ -19,20 +19,36 @@ measuring both retrieval quality and answer quality.
                ▼                               ▼
         retrieval_cases.py              answer_cases.py
                │                               │
-               ▼                               ▼
-         Retrieval Eval                   Answer Eval
-      search_contracts_direct()      run_agent_with_details()
+               └──────────────┬────────────────┘
+                              ▼
+                  langfuse_datasets.sync_dataset()
+          Langfuse Datasets: cuad-retrieval / cuad-answer
+                              │
+                              ▼
+                  Langfuse.run_experiment()
+               │                               │
+         retrieval task                    answer task
+    embed + pgvector search       run_agent_with_details()
                │                               │
      ┌─────────┼──────────┐             ┌──────┴──────┐
      │         │          │             │             │
   Recall@K   MRR       nDCG       Correctness  Faithfulness
      │         │          │             │             │
      └─────────┴──────────┘             └──────┬──────┘
-                                               │
-                                          pydantic_evals
-                                               │
-                                            Logfire
+                              │
+                              ▼
+        Langfuse: one trace + scores per item, one dataset run
+           per eval run  (+ evals/results/*.json snapshot)
 ```
+
+### How it shows up in Langfuse
+
+| Langfuse concept | What it holds here |
+|---|---|
+| **Dataset** (`cuad-retrieval`, `cuad-answer`) | One item per CUAD annotation: `input` (query or question), `expected_output` (the gold contract's `document_name` plus its relevant `chunk_id`s, or the gold clause text), `metadata` (category, document). Item ids are stable hashes, so re-running only uploads new or changed items. |
+| **Dataset run** | One per `run_eval` invocation, named `<mode>-<timestamp>`, with `k` / `limit_per_category` in its metadata. Compare runs side by side under *Datasets → \<dataset\> → Runs*. |
+| **Trace** | One per item: `experiment-item-task` (the agent run, tool calls, embeddings and LLM generations) and `experiment-item-evaluation` (the judge's LLM call). |
+| **Scores** | Every metric on each trace (`recall@8`, `mrr`, `correctness`, …). The judge's reasoning is the score comment. Run-level `avg_<metric>` scores sit on the dataset run. |
 
 ---
 
@@ -41,11 +57,12 @@ measuring both retrieval quality and answer quality.
 | File | Purpose |
 |------|---------|
 | `cuad_loader.py` | Loads CUAD JSON, multi-signal relevance, stratified sampler |
-| `retrieval_cases.py` | Builds oracle retrieval `Dataset` (offline DB label step) |
-| `answer_cases.py` | Builds NL-question answer `Dataset` (all 41 category templates) |
-| `metrics.py` | Recall@K, Precision@K, MRR, nDCG — pure Python, no LLM |
-| `answer_evaluators.py` | `QualityJudge` — one structured gpt-4o-mini call per case |
-| `run_eval.py` | CLI runner with `--mode retrieval\|answer\|all` |
+| `retrieval_cases.py` | Builds oracle retrieval items (offline DB label step) |
+| `answer_cases.py` | Builds NL-question answer items (all 41 category templates) |
+| `langfuse_datasets.py` | Stable item ids + upsert of items into Langfuse Datasets |
+| `metrics.py` | Recall@K, Precision@K, MRR, nDCG — pure Python, no LLM — as a Langfuse evaluator |
+| `answer_evaluators.py` | `quality_judge` — one structured gpt-4o-mini call per case, returns two scores |
+| `run_eval.py` | CLI runner on `Langfuse.run_experiment`, `--mode retrieval\|answer\|all` |
 | `results/` | Timestamped JSON snapshots of every completed run |
 
 ---
@@ -82,10 +99,12 @@ Flags:
   --limit         Max cases/cat for retrieval   (default: 50)
   --answer-limit  Max cases/cat for answer eval (default: 10)
   --k             Retrieval depth K             (default: 8)
-  --smoke         Run only 5 cases/mode for a cheap sanity check
-  --logfire / --no-logfire
-                  Upload to Logfire Datasets & Experiments
-                  (default: ON for answer mode, OFF for retrieval-only)
+  --smoke         Run only 5 cases/category for a cheap sanity check
+  --langfuse / --no-langfuse
+                  Sync cases to Langfuse Datasets and record the run as an
+                  experiment (default: ON when LANGFUSE_* keys are set).
+                  --no-langfuse runs locally with tracing disabled.
+  --concurrency   Max cases run at once           (default: 8)
   --no-save       Skip writing evals/results/*.json snapshots
 ```
 
@@ -119,6 +138,13 @@ A DB chunk is considered **relevant** to a CUAD annotation if any of these signa
 | MRR | `1 / rank(first relevant)` | > 0.60 |
 | nDCG@K | `DCG@K / IDCG@K` (binary relevance) | > 0.65 |
 
+A retrieved chunk counts as relevant only if both its `document_name` and its
+`chunk_id` match a labelled chunk. `chunk_id` restarts at 0 in every contract, so
+chunk 3 of a different contract is a miss, even when chunk 3 of the gold contract
+is relevant. The search is not filtered by document, so clauses that read almost
+the same in every contract (Governing Law, Effective Date) mostly retrieve other
+contracts' versions and score near 0.
+
 ### Answer quality (LLM judge — gpt-4o-mini)
 
 | Metric | Rubric |
@@ -132,9 +158,13 @@ Target: Correctness > 0.65, Faithfulness > 0.80
 
 ## Results
 
-JSON snapshots are saved to `evals/results/YYYY-MM-DD_HH-MM_{mode}.json` after each run.
-Logfire experiment results appear under **AI Evaluations → Datasets & Experiments** in the
-project configured by `logfire.configure()`.
+Each run prints Langfuse's summary, a per-category table and a link to the dataset run,
+and saves a JSON snapshot to `evals/results/{mode}-YYYY-MM-DD_HH-MM-SS.json` (inputs,
+outputs, scores and trace id per item).
+
+In Langfuse, open **Datasets → cuad-retrieval / cuad-answer → Runs** to see and compare
+runs; click an item to jump to its trace. Credentials come from `LANGFUSE_PUBLIC_KEY`,
+`LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` (or `LANGFUSE_HOST`) in `.env`.
 
 ---
 

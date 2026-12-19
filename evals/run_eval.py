@@ -1,21 +1,34 @@
-"""CLI runner for the CUAD RAG Evaluation Suite.
+"""CLI runner for the CUAD RAG Evaluation Suite, built on Langfuse Experiments.
 
 Modes
 ─────
   retrieval   Vector retrieval metrics only (Recall@K, Precision@K, MRR, nDCG).
-              Uses a shared DB pool + OpenAI embedding client.
               Embedding API calls are made; no LLM generation → cheap.
 
   answer      Full agent pipeline + structured LLM judge (correctness + faithfulness).
               Each case = 1 agent run + 1 gpt-4o-mini judge call → moderate cost.
-              Logfire is ON by default for answer runs.
 
   all         Runs retrieval then answer in sequence.
 
+What happens in Langfuse (when LANGFUSE_* keys are set)
+───────────────────────────────────────────────────────
+  1. Cases are upserted into a Langfuse Dataset ("cuad-retrieval" or
+     "cuad-answer"). Item ids are stable, so re-runs don't duplicate items.
+  2. `Langfuse.run_experiment` runs the task on every selected item. Each item
+     gets its own trace (task → retrieval / agent → LLM calls), linked to the
+     dataset item.
+  3. Evaluators turn each output into scores (recall@8, mrr, correctness, …)
+     attached to that trace. A run evaluator adds run-level averages.
+  4. The run appears under Datasets → <dataset> → Runs, where runs (e.g. two
+     values of --k, or two prompt versions) can be compared side by side.
+
+  --no-langfuse (or missing keys) runs the same experiment locally with
+  tracing disabled: you still get the terminal report and the JSON snapshot.
+
 Quick start
 ───────────
-  # Smoke test — 5 cases, retrieval only, no Logfire
-  uv run python -m evals.run_eval --mode retrieval --smoke --no-logfire
+  # Smoke test — 5 cases per category, retrieval only
+  uv run python -m evals.run_eval --mode retrieval --smoke
 
   # Answer eval, Governing Law only, 10 cases/category
   uv run python -m evals.run_eval --mode answer --categories "Governing Law"
@@ -23,8 +36,8 @@ Quick start
   # Full retrieval benchmark, all categories, K=5
   uv run python -m evals.run_eval --mode retrieval --k 5 --limit 50
 
-  # Full benchmark, all metrics, Logfire on
-  uv run python -m evals.run_eval --mode all --limit 50 --answer-limit 10
+  # Same, but nothing sent to Langfuse
+  uv run python -m evals.run_eval --mode retrieval --no-langfuse
 """
 from __future__ import annotations
 
@@ -33,9 +46,10 @@ import asyncio
 import json
 import logging
 import os
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Dict, List, Optional, TypeVar
 
 # ---------------------------------------------------------------------------
 # Auto-load .env from the project root
@@ -49,23 +63,27 @@ if _ENV_FILE.exists():
             _k, _, _v = _line.partition("=")
             os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
 
-import logfire
 import pydantic_core
-from openai import AsyncOpenAI
+from langfuse import Evaluation
+from langfuse.openai import AsyncOpenAI
 
-from evals.answer_cases import AnswerInput, build_answer_dataset
-from evals.answer_evaluators import AnswerOutput
-from evals.retrieval_cases import RetrievalInput, build_retrieval_dataset
+from evals import answer_cases, retrieval_cases
+from evals.answer_evaluators import quality_judge
+from evals.langfuse_datasets import EvalItem, sync_dataset
+from evals.metrics import make_retrieval_evaluator
 from src.agent import run_agent_with_details
 from src.database import database_connect
+from src.tracing import flush_langfuse, get_langfuse
 
 logger = logging.getLogger("evals.run_eval")
 
 RESULTS_DIR = Path(__file__).parent / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
+T = TypeVar("T")
+
 # ---------------------------------------------------------------------------
-# Retrieval SQL (shared pool variant — avoids creating a new pool per case)
+# Retrieval SQL (same queries as production retrieve_contracts)
 # ---------------------------------------------------------------------------
 
 _SQL_WITH_CAT = """
@@ -87,29 +105,54 @@ _SQL_NO_CAT = """
 
 
 # ---------------------------------------------------------------------------
-# Task functions
+# Event-loop bridge
 # ---------------------------------------------------------------------------
 
 
-def make_retrieval_task(pool, openai_client: AsyncOpenAI):
-    """Factory returning an async retrieval task bound to shared pool + client.
+class _MainLoopBridge:
+    """Run coroutines on the main event loop from Langfuse's experiment loop.
 
-    Using a factory avoids creating a new DB pool and OpenAI client per case,
-    which would be prohibitively expensive for large eval runs.
+    `Langfuse.run_experiment` is synchronous and runs the experiment on its own
+    event loop. We call it via `asyncio.to_thread`, so that loop lives in a
+    worker thread while the main loop stays free. An asyncpg pool belongs to
+    the loop that created it, so DB queries are sent back to the main loop
+    through this bridge instead of opening a new pool per case.
     """
 
-    async def run_retrieval(inp: RetrievalInput) -> List[Dict[str, Any]]:
-        """Embed query and run pgvector similarity search."""
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    async def run(self, coro: Awaitable[T]) -> T:
+        future = asyncio.run_coroutine_threadsafe(coro, self._loop)  # type: ignore[arg-type]
+        return await asyncio.wrap_future(future)
+
+
+# ---------------------------------------------------------------------------
+# Task functions (called by run_experiment once per dataset item)
+# ---------------------------------------------------------------------------
+
+
+def _item_input(item: Any) -> Dict[str, Any]:
+    """Dataset items are Langfuse DatasetItem objects or plain dicts (--no-langfuse)."""
+    return item["input"] if isinstance(item, dict) else item.input
+
+
+def make_retrieval_task(pool, bridge: _MainLoopBridge, k: int):
+    """Return a task that embeds the query and runs the pgvector search."""
+    openai_client = AsyncOpenAI()  # langfuse.openai → embedding call is traced
+
+    async def retrieval_task(*, item: Any, **kwargs: Any) -> List[Dict[str, Any]]:
+        inp = _item_input(item)
         embedding = await openai_client.embeddings.create(
-            input=inp.query,
+            input=inp["query"],
             model="text-embedding-3-small",
         )
         emb_json = pydantic_core.to_json(embedding.data[0].embedding).decode()
 
-        if inp.category:
-            rows = await pool.fetch(_SQL_WITH_CAT, emb_json, inp.k, inp.category)
+        if inp.get("category"):
+            rows = await bridge.run(pool.fetch(_SQL_WITH_CAT, emb_json, k, inp["category"]))
         else:
-            rows = await pool.fetch(_SQL_NO_CAT, emb_json, inp.k)
+            rows = await bridge.run(pool.fetch(_SQL_NO_CAT, emb_json, k))
 
         return [
             {
@@ -122,32 +165,89 @@ def make_retrieval_task(pool, openai_client: AsyncOpenAI):
             for row in rows
         ]
 
-    return run_retrieval
+    return retrieval_task
 
 
-async def run_answer(inp: AnswerInput) -> AnswerOutput:
-    """Task function: run the full agent pipeline and return answer + context.
+async def answer_task(*, item: Any, **kwargs: Any) -> Dict[str, str]:
+    """Run the full agent and return its answer plus the contract context it saw.
 
-    Extracts the retrieved context from retrieve_contracts tool call results
-    only (not retrieve_products), since we're evaluating contract clause QA.
+    run_agent_with_details is @observe-decorated, so the agent run, its tool
+    calls and retrieval spans nest under this item's trace in Langfuse.
     """
-    result = await run_agent_with_details(inp.question)
+    inp = _item_input(item)
+    result = await run_agent_with_details(inp["question"])
 
     retrieved_context = "\n\n---\n\n".join(
         tc["result"]
         for tc in result.get("tool_calls", [])
         if tc.get("result") and tc.get("tool_name") == "retrieve_contracts"
     )
+    return {"answer_text": result["output"], "retrieved_context": retrieved_context}
 
-    return AnswerOutput(
-        answer_text=result["output"],
-        retrieved_context=retrieved_context,
+
+# ---------------------------------------------------------------------------
+# Run-level evaluator
+# ---------------------------------------------------------------------------
+
+
+def mean_scores(*, item_results: List[Any], **kwargs: Any) -> List[Evaluation]:
+    """Average every numeric item score into a run-level `avg_<name>` score."""
+    values: Dict[str, List[float]] = defaultdict(list)
+    for result in item_results:
+        for ev in result.evaluations:
+            if isinstance(ev.value, (int, float)) and not isinstance(ev.value, bool):
+                values[ev.name].append(float(ev.value))
+    return [
+        Evaluation(
+            name=f"avg_{name}",
+            value=sum(vals) / len(vals),
+            comment=f"Mean over {len(vals)} items",
+        )
+        for name, vals in values.items()
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Experiment runner
+# ---------------------------------------------------------------------------
+
+
+async def _run_experiment(
+    *,
+    mode: str,
+    dataset_name: str,
+    dataset_description: str,
+    items: List[EvalItem],
+    task: Any,
+    evaluators: List[Any],
+    run_metadata: Dict[str, str],
+    use_langfuse: bool,
+    concurrency: int,
+) -> Any:
+    lf = get_langfuse()
+
+    if use_langfuse:
+        data: List[Any] = await asyncio.to_thread(
+            sync_dataset, lf, dataset_name, dataset_description, items
+        )
+    else:
+        data = [dict(it) for it in items]
+
+    run_name = f"{mode}-{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
+    logger.info("Running experiment %s on %d items (concurrency=%d)", run_name, len(data), concurrency)
+
+    return await asyncio.to_thread(
+        lf.run_experiment,
+        name=dataset_name,
+        run_name=run_name,
+        description=f"CUAD {mode} eval",
+        data=data,
+        task=task,
+        evaluators=evaluators,
+        run_evaluators=[mean_scores],
+        max_concurrency=concurrency,
+        metadata=run_metadata,
     )
-
-
-# ---------------------------------------------------------------------------
-# Mode runners
-# ---------------------------------------------------------------------------
 
 
 async def run_retrieval_eval(
@@ -156,25 +256,20 @@ async def run_retrieval_eval(
     k: int,
     smoke: bool,
     save_results: bool,
+    use_langfuse: bool,
+    concurrency: int,
 ) -> Dict[str, Any]:
-    """Build and run the retrieval evaluation dataset."""
     effective_limit = 5 if smoke else limit
     logger.info(
-        "Building retrieval dataset — categories=%s  limit=%d/cat  k=%d",
+        "Building retrieval items — categories=%s  limit=%d/cat  k=%d",
         categories or "all",
         effective_limit,
         k,
     )
-
-    dataset = await build_retrieval_dataset(
-        categories=categories,
-        limit_per_category=effective_limit,
-        k=k,
+    items = await retrieval_cases.build_retrieval_items(
+        categories=categories, limit_per_category=effective_limit
     )
-    n_cases = len(dataset.cases)
-    logger.info("Retrieval dataset ready: %d cases", n_cases)
-
-    if n_cases == 0:
+    if not items:
         logger.warning(
             "No retrieval cases built. Is the contracts table populated? "
             "Run `make backend-contracts` first."
@@ -182,16 +277,21 @@ async def run_retrieval_eval(
         return {"mode": "retrieval", "case_count": 0}
 
     async with database_connect(False) as pool:
-        openai_client = AsyncOpenAI()
-        task_fn = make_retrieval_task(pool, openai_client)
-        report = await dataset.evaluate(task_fn)
+        bridge = _MainLoopBridge(asyncio.get_running_loop())
+        result = await _run_experiment(
+            mode="retrieval",
+            dataset_name=retrieval_cases.DATASET_NAME,
+            dataset_description=retrieval_cases.DATASET_DESCRIPTION,
+            items=items,
+            task=make_retrieval_task(pool, bridge, k),
+            evaluators=[make_retrieval_evaluator(k)],
+            run_metadata={"k": str(k), "limit_per_category": str(effective_limit)},
+            use_langfuse=use_langfuse,
+            concurrency=concurrency,
+        )
 
-    report.print(include_input=False, include_output=False)
-
-    if save_results:
-        _save_report(report, mode="retrieval")
-
-    return {"mode": "retrieval", "case_count": n_cases}
+    _report(result, mode="retrieval", save=save_results)
+    return {"mode": "retrieval", "case_count": len(items), "url": result.dataset_run_url}
 
 
 async def run_answer_eval(
@@ -199,60 +299,125 @@ async def run_answer_eval(
     limit: int,
     smoke: bool,
     save_results: bool,
+    use_langfuse: bool,
+    concurrency: int,
 ) -> Dict[str, Any]:
-    """Build and run the answer quality evaluation dataset."""
     effective_limit = 5 if smoke else limit
     logger.info(
-        "Building answer dataset — categories=%s  limit=%d/cat",
+        "Building answer items — categories=%s  limit=%d/cat",
         categories or "all",
         effective_limit,
     )
-
-    dataset = build_answer_dataset(
-        categories=categories,
-        limit_per_category=effective_limit,
+    items = answer_cases.build_answer_items(
+        categories=categories, limit_per_category=effective_limit
     )
-    n_cases = len(dataset.cases)
-    logger.info("Answer dataset ready: %d cases", n_cases)
-
-    if n_cases == 0:
+    if not items:
         logger.warning("No answer cases built — check your CUAD annotations file.")
         return {"mode": "answer", "case_count": 0}
 
     # Warn before full (non-smoke) runs about LLM cost
-    if not smoke and n_cases > 20:
+    if not smoke and len(items) > 20:
         print(
-            f"\n⚠️  About to run {n_cases} agent calls + {n_cases} judge calls "
+            f"\n⚠️  About to run {len(items)} agent calls + {len(items)} judge calls "
             f"(gpt-4o-mini). Press Ctrl-C within 5 s to abort...\n"
         )
         await asyncio.sleep(5)
 
-    report = await dataset.evaluate(run_answer)
-    report.print(include_input=True, include_output=True)
+    result = await _run_experiment(
+        mode="answer",
+        dataset_name=answer_cases.DATASET_NAME,
+        dataset_description=answer_cases.DATASET_DESCRIPTION,
+        items=items,
+        task=answer_task,
+        evaluators=[quality_judge],
+        run_metadata={"limit_per_category": str(effective_limit)},
+        use_langfuse=use_langfuse,
+        concurrency=concurrency,
+    )
 
-    if save_results:
-        _save_report(report, mode="answer")
-
-    return {"mode": "answer", "case_count": n_cases}
+    _report(result, mode="answer", save=save_results)
+    return {"mode": "answer", "case_count": len(items), "url": result.dataset_run_url}
 
 
 # ---------------------------------------------------------------------------
-# Result persistence
+# Reporting
 # ---------------------------------------------------------------------------
 
 
-def _save_report(report: Any, mode: str) -> None:
-    """Persist a pydantic_evals report to evals/results/ as timestamped JSON."""
-    timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
-    path = RESULTS_DIR / f"{timestamp}_{mode}.json"
+def _item_metadata(item: Any) -> Dict[str, Any]:
+    meta = item.get("metadata") if isinstance(item, dict) else getattr(item, "metadata", None)
+    return meta if isinstance(meta, dict) else {}
+
+
+def _per_category_table(result: Any) -> str:
+    """Mean of every numeric score, grouped by CUAD category."""
+    by_cat: Dict[str, Dict[str, List[float]]] = defaultdict(lambda: defaultdict(list))
+    score_names: List[str] = []
+    for r in result.item_results:
+        cat = _item_metadata(r.item).get("category", "?")
+        for ev in r.evaluations:
+            if isinstance(ev.value, (int, float)) and not isinstance(ev.value, bool):
+                by_cat[cat][ev.name].append(float(ev.value))
+                if ev.name not in score_names:
+                    score_names.append(ev.name)
+    if not by_cat:
+        return ""
+
+    cat_width = max(len("category"), *(len(c) for c in by_cat))
+    header = f"  {'category':<{cat_width}}  {'n':>4}  " + "  ".join(f"{n:>12}" for n in score_names)
+    lines = [header, "  " + "─" * (len(header) - 2)]
+    for cat in sorted(by_cat):
+        scores = by_cat[cat]
+        n = max(len(v) for v in scores.values())
+        cells = "  ".join(
+            f"{sum(scores[s]) / len(scores[s]):>12.3f}" if scores.get(s) else f"{'—':>12}"
+            for s in score_names
+        )
+        lines.append(f"  {cat:<{cat_width}}  {n:>4}  {cells}")
+    return "\n".join(lines)
+
+
+def _report(result: Any, mode: str, save: bool) -> None:
+    print(result.format())
+    table = _per_category_table(result)
+    if table:
+        print("\nPer-category averages\n" + table)
+    if result.dataset_run_url:
+        print(f"\n🔗 Langfuse run → {result.dataset_run_url}")
+    if save:
+        _save_result(result, mode)
+
+
+def _save_result(result: Any, mode: str) -> None:
+    """Persist a Langfuse ExperimentResult to evals/results/ as timestamped JSON."""
+    path = RESULTS_DIR / f"{result.run_name}.json"
+
+    def _ev(ev: Evaluation) -> Dict[str, Any]:
+        return {"name": ev.name, "value": ev.value, "comment": ev.comment}
+
+    data = {
+        "mode": mode,
+        "experiment": result.name,
+        "run_name": result.run_name,
+        "dataset_run_id": result.dataset_run_id,
+        "dataset_run_url": result.dataset_run_url,
+        "run_evaluations": [_ev(ev) for ev in result.run_evaluations],
+        "items": [
+            {
+                "dataset_item_id": r.item["id"] if isinstance(r.item, dict) else r.item.id,
+                "input": _item_input(r.item),
+                "metadata": _item_metadata(r.item),
+                "output": r.output,
+                "evaluations": [_ev(ev) for ev in r.evaluations],
+                "trace_id": r.trace_id,
+            }
+            for r in result.item_results
+        ],
+    }
     try:
-        if hasattr(report, "model_dump"):
-            data = report.model_dump()
-        else:
-            data = {"repr": str(report)}
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, default=str)
-        print(f"\n💾 Results saved → {path}")
+        print(f"💾 Results saved → {path}")
     except Exception as exc:
         logger.warning("Could not save results snapshot: %s", exc)
 
@@ -305,16 +470,23 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument(
         "--smoke",
         action="store_true",
-        help="Smoke mode: run only 5 cases per mode to validate setup cheaply",
+        help="Smoke mode: run only 5 cases per category to validate setup cheaply",
     )
     p.add_argument(
-        "--logfire",
+        "--langfuse",
         action=argparse.BooleanOptionalAction,
-        default=None,
+        default=True,
         help=(
-            "Upload results to Logfire Datasets & Experiments. "
-            "Default: ON for answer mode, OFF for retrieval-only."
+            "Sync cases to Langfuse Datasets and record the run as a Langfuse "
+            "experiment (default: on when LANGFUSE_* keys are set)."
         ),
+    )
+    p.add_argument(
+        "--concurrency",
+        type=int,
+        default=8,
+        metavar="N",
+        help="Max cases run at once (default: 8; each answer case opens its own DB pool)",
     )
     p.add_argument(
         "--no-save",
@@ -324,49 +496,49 @@ def _parse_args() -> argparse.Namespace:
     return p.parse_args()
 
 
-async def _main(args: argparse.Namespace) -> None:
+async def _main(args: argparse.Namespace, use_langfuse: bool) -> None:
     categories = (
         [c.strip() for c in args.categories.split(",")]
         if args.categories
         else None
     )
-
-    # Logfire: on by default for answer eval, off by default for retrieval-only
-    use_logfire = args.logfire
-    if use_logfire is None:
-        use_logfire = args.mode in ("answer", "all")
-
-    if use_logfire:
-        logfire.configure()
-        logger.info("Logfire configured — results will upload to Datasets & Experiments")
-
     save = not args.no_save
     summaries: List[Dict[str, Any]] = []
 
     if args.mode in ("retrieval", "all"):
-        s = await run_retrieval_eval(
-            categories=categories,
-            limit=args.limit,
-            k=args.k,
-            smoke=args.smoke,
-            save_results=save,
+        summaries.append(
+            await run_retrieval_eval(
+                categories=categories,
+                limit=args.limit,
+                k=args.k,
+                smoke=args.smoke,
+                save_results=save,
+                use_langfuse=use_langfuse,
+                concurrency=args.concurrency,
+            )
         )
-        summaries.append(s)
 
     if args.mode in ("answer", "all"):
-        s = await run_answer_eval(
-            categories=categories,
-            limit=args.answer_limit,
-            smoke=args.smoke,
-            save_results=save,
+        summaries.append(
+            await run_answer_eval(
+                categories=categories,
+                limit=args.answer_limit,
+                smoke=args.smoke,
+                save_results=save,
+                use_langfuse=use_langfuse,
+                concurrency=args.concurrency,
+            )
         )
-        summaries.append(s)
+
+    flush_langfuse()
 
     print("\n" + "═" * 50)
     print("  Evaluation Complete")
     print("═" * 50)
     for s in summaries:
         print(f"  {s['mode']:12s}  {s['case_count']} cases")
+        if s.get("url"):
+            print(f"  {'':12s}  {s['url']}")
     print()
 
 
@@ -376,7 +548,19 @@ def main() -> None:
         format="%(asctime)s  %(name)-30s  %(levelname)s  %(message)s",
     )
     args = _parse_args()
-    asyncio.run(_main(args))
+
+    has_keys = bool(os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY"))
+    use_langfuse = args.langfuse and has_keys
+    if args.langfuse and not has_keys:
+        logger.warning(
+            "LANGFUSE_PUBLIC_KEY / LANGFUSE_SECRET_KEY not set — running locally "
+            "without Langfuse. Add them to .env to see runs in Langfuse."
+        )
+    if not use_langfuse:
+        # Must be set before the Langfuse client is created (first get_langfuse()).
+        os.environ["LANGFUSE_TRACING_ENABLED"] = "false"
+
+    asyncio.run(_main(args, use_langfuse))
 
 
 if __name__ == "__main__":

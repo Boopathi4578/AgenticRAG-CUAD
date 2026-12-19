@@ -284,7 +284,7 @@ with st.sidebar:
         st.rerun()
 
     st.caption(
-        "Agentic RAG powered by Pydantic AI, OpenAI GPT-4o-mini, PostgreSQL pgvector & Logfire."
+        "Agentic RAG powered by Pydantic AI, OpenAI GPT-4o-mini, PostgreSQL pgvector & Langfuse."
     )
 
 

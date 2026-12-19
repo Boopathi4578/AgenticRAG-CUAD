@@ -54,13 +54,13 @@ collect-data: ## Collect contracts data from CUAD
 
 # ── Evaluation (CUAD ground truth) ───────────
 
-eval-smoke: ## Smoke test: 5 retrieval cases, no LLM calls, no Logfire
-	uv run python -m evals.run_eval --mode retrieval --smoke --no-logfire
+eval-smoke: ## Smoke test: 5 retrieval cases/category, no LLM calls, recorded in Langfuse
+	uv run python -m evals.run_eval --mode retrieval --smoke
 
 eval-retrieval: ## Retrieval eval: Recall@K / Precision@K / MRR / nDCG  (all categories, limit=50)
-	uv run python -m evals.run_eval --mode retrieval --limit 50 --no-logfire
+	uv run python -m evals.run_eval --mode retrieval --limit 50
 
-eval-answer: ## Answer eval: correctness + faithfulness via LLM judge  (10 cases/category, Logfire ON)
+eval-answer: ## Answer eval: correctness + faithfulness via LLM judge  (10 cases/category)
 	uv run python -m evals.run_eval --mode answer --answer-limit 10
 
 eval-full: ## Full benchmark: retrieval (50/cat) then answer eval (10/cat)
@@ -84,6 +84,7 @@ lint: ## Run basic Python lint checks
 	uv run python -m py_compile evals/retrieval_cases.py
 	uv run python -m py_compile evals/answer_cases.py
 	uv run python -m py_compile evals/metrics.py
+	uv run python -m py_compile evals/langfuse_datasets.py
 	uv run python -m py_compile evals/answer_evaluators.py
 	uv run python -m py_compile evals/run_eval.py
 

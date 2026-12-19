@@ -5,10 +5,10 @@ as the query), these cases use realistic human questions to evaluate the
 full RAG pipeline end-to-end:
 
   Question  = NL template rendered for a specific document + category
-  Expected  = gold annotation text from CUAD (stored in AnswerInput.gold_text,
-              not as expected_output, so Dataset type params stay clean)
+  Expected  = gold annotation text from CUAD, stored as the Langfuse dataset
+              item's expected_output so it shows next to every run's answer
 
-The judge evaluator (QualityJudge) reads gold_text from ctx.inputs.gold_text.
+The judge evaluator (quality_judge) reads it from expected_output["gold_text"].
 
 Cost control
 ────────────
@@ -17,12 +17,10 @@ Use --answer-limit 50 for a final benchmark run.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Dict, List, Optional
 
-from pydantic_evals import Case, Dataset
-
 from evals.cuad_loader import load_annotations, sample_annotations
+from evals.langfuse_datasets import EvalItem, make_item_id
 
 # ---------------------------------------------------------------------------
 # Natural-language question templates for all 41 CUAD categories
@@ -167,18 +165,18 @@ _DEFAULT_TEMPLATE = (
 
 
 # ---------------------------------------------------------------------------
-# Input type
+# Dataset item shape
 # ---------------------------------------------------------------------------
+#
+#   input            {"question": <NL question>, "category", "document_name"}
+#   expected_output  {"gold_text": <CUAD gold clause text>}
+#   metadata         {"category", "document_name", "start_char"}
 
-
-@dataclass(frozen=True)
-class AnswerInput:
-    """Input to the answer task function, passed by pydantic_evals as ctx.inputs."""
-
-    question: str        # rendered NL question for the RAG agent
-    document_name: str   # full CUAD filename (for traceability)
-    category: str        # CUAD clause category
-    gold_text: str       # expected answer text; read by QualityJudge via ctx.inputs
+DATASET_NAME = "cuad-answer"
+DATASET_DESCRIPTION = (
+    "End-to-end answer benchmark: natural-language questions about CUAD "
+    "contract clauses, with the gold clause text as the expected output."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -207,28 +205,18 @@ def _doc_short(doc_name: str, max_len: int = 45) -> str:
 # ---------------------------------------------------------------------------
 
 
-def build_answer_dataset(
+def build_answer_items(
     categories: Optional[List[str]] = None,
     limit_per_category: int = 10,
     seed: int = 42,
-) -> Dataset:
-    """Build a pydantic_evals Dataset for answer quality evaluation.
-
-    Each case contains:
-      - inputs:  AnswerInput (question, document, category, gold_text)
-      - No expected_output — gold text lives in AnswerInput.gold_text
-        so Dataset type params stay clean for the AnswerOutput output type.
+) -> List[EvalItem]:
+    """Build answer eval items (Langfuse dataset item shape).
 
     Args:
         categories:          Optional category filter.
         limit_per_category:  Max cases per category. Keep ≤ 10 to control LLM costs.
         seed:                RNG seed for reproducibility.
-
-    Returns:
-        pydantic_evals Dataset ready for evaluation with QualityJudge.
     """
-    from evals.answer_evaluators import QualityJudge  # noqa: PLC0415
-
     data = load_annotations()
     sampled = sample_annotations(
         data,
@@ -237,32 +225,35 @@ def build_answer_dataset(
         seed=seed,
     )
 
-    cases: List[Case] = []
+    items: List[EvalItem] = []
+    seen_ids: set[str] = set()
     for doc_name, ann in sampled:
         template = NL_TEMPLATES.get(ann.category, _DEFAULT_TEMPLATE)
         question = template.format(
             doc_short=_doc_short(doc_name),
             category=ann.category,
         )
-        safe_doc = doc_name[:25].replace(" ", "_")
-        safe_cat = ann.category.replace(" ", "_")
-        case_name = f"{safe_doc}__{safe_cat}__{ann.start_char}"
 
-        cases.append(
-            Case(
-                name=case_name,
-                inputs=AnswerInput(
-                    question=question,
-                    document_name=doc_name,
-                    category=ann.category,
-                    gold_text=ann.text,
-                ),
-                metadata={"category": ann.category, "doc_name": doc_name},
+        item_id = make_item_id(DATASET_NAME, doc_name, ann.category, ann.start_char)
+        if item_id in seen_ids:
+            continue
+        seen_ids.add(item_id)
+
+        items.append(
+            EvalItem(
+                id=item_id,
+                input={
+                    "question": question,
+                    "category": ann.category,
+                    "document_name": doc_name,
+                },
+                expected_output={"gold_text": ann.text},
+                metadata={
+                    "category": ann.category,
+                    "document_name": doc_name,
+                    "start_char": ann.start_char,
+                },
             )
         )
 
-    return Dataset(
-        name="cuad-answer-eval",
-        cases=cases,
-        evaluators=[QualityJudge()],
-    )
+    return items
