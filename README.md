@@ -11,7 +11,7 @@ An Agentic RAG application using **Pydantic AI**, **Langfuse**, **OpenAI**, and 
 | Agent Framework | [Pydantic AI](https://ai.pydantic.dev/) |
 | LLM / Embeddings | OpenAI `gpt-4o-mini` + `text-embedding-3-small` |
 | Vector Database | PostgreSQL + `pgvector` (HNSW index) |
-| Observability | [Langfuse v4](https://langfuse.com/) (`@observe`, traces, LLM spans) |
+| Observability | [Langfuse v4](https://langfuse.com/), self-hosted with Docker Compose (`@observe`, traces, LLM spans) |
 | Evals | [Langfuse Datasets & Experiments](https://langfuse.com/docs/evaluation/experiments/overview) (`run_experiment`, scores) |
 | Frontend | Streamlit |
 | DB Migrations | Alembic |
@@ -52,6 +52,9 @@ An Agentic RAG application using **Pydantic AI**, **Langfuse**, **OpenAI**, and 
 │   ├── answer_evaluators.py    # LLM judge (quality_judge via gpt-4o-mini)
 │   ├── run_eval.py             # Langfuse experiment runner (--mode retrieval|answer|all)
 │   └── results/                # Timestamped JSON eval snapshots
+├── langfuse/
+│   ├── docker-compose.yml      # Self-hosted Langfuse v4 (web, worker, Postgres, ClickHouse, Redis, MinIO)
+│   └── init_env.sh             # Generates langfuse/.env: secrets + project API keys (gitignored)
 └── data/
     ├── contracts/              # Raw CUAD contract .txt files (from data_collect.py)
     └── contracts_annotations.json  # CUAD-QA clause annotations (from data_collect.py)
@@ -81,10 +84,10 @@ cp .env.example .env
 # Required
 OPENAI_API_KEY=sk-...
 
-# Langfuse observability (optional but recommended)
+# Langfuse observability (optional but recommended): see "Self-hosted Langfuse" below
 LANGFUSE_PUBLIC_KEY=pk-lf-...
 LANGFUSE_SECRET_KEY=sk-lf-...
-LANGFUSE_HOST=https://cloud.langfuse.com
+LANGFUSE_BASE_URL=http://localhost:3000
 
 # PostgreSQL (defaults to local)
 POSTGRES_SERVER_DSN=postgresql://postgres:postgres@localhost:5432
@@ -260,6 +263,10 @@ make eval-answer        Answer quality eval (LLM judge)
 make eval-full          Full benchmark: retrieval + answer
 make lint               Compile-check all Python source files
 make clean              Remove __pycache__ and .pyc files
+make langfuse-init      Generate langfuse/.env (secrets + API keys); never overwrites
+make langfuse-up        Start self-hosted Langfuse (http://localhost:3000)
+make langfuse-down      Stop self-hosted Langfuse (data kept in Docker volumes)
+make langfuse-logs      Follow Langfuse web + worker logs
 ```
 
 ---
@@ -273,4 +280,18 @@ Every agent run, tool call, and direct retrieval is traced via **Langfuse v4**:
 - `@observe(name="search_contracts_direct", as_type="retriever")` — direct contract search
 - Tool-level observations for `retrieve_products` and `retrieve_contracts`
 
-Configure `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_HOST` in `.env` to enable cloud observability. Traces flush automatically on shutdown via `flush_langfuse()`.
+Configure `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_BASE_URL` in `.env` to enable observability. Traces flush automatically on shutdown via `flush_langfuse()`.
+
+### Self-hosted Langfuse
+
+Langfuse runs locally in Docker (needs Docker Desktop running; about 1 GB of images on first pull):
+
+```bash
+make langfuse-up
+```
+
+The first run creates `langfuse/.env` with random secrets and a project API key pair, then starts the stack. Copy `LANGFUSE_INIT_PROJECT_PUBLIC_KEY` / `LANGFUSE_INIT_PROJECT_SECRET_KEY` from `langfuse/.env` into the root `.env` as `LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY`, with `LANGFUSE_BASE_URL=http://localhost:3000`.
+
+Open http://localhost:3000 and sign up with any email and password: the account lives only in your local instance, and new users join the *Agentic RAG Catalogue Tool* project as owners. Only the UI (3000) and MinIO (9090) are published, on `127.0.0.1`; Langfuse's own Postgres, Redis and ClickHouse stay inside Docker, so they don't clash with the app's Postgres on 5432.
+
+`make langfuse-down` stops it and keeps all data in the `langfuse_*` Docker volumes. Don't regenerate `langfuse/.env` after first start: the data is tied to those secrets. To use Langfuse Cloud instead, point the three `LANGFUSE_*` variables at your cloud project (`LANGFUSE_BASE_URL=https://cloud.langfuse.com` or `https://us.cloud.langfuse.com`).

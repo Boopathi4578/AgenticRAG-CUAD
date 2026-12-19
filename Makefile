@@ -1,6 +1,7 @@
 .PHONY: help dev backend-build backend-contracts backend-search \
        lint clean \
-       eval-smoke eval-retrieval eval-answer eval-full
+       eval-smoke eval-retrieval eval-answer eval-full \
+       langfuse-init langfuse-up langfuse-down langfuse-logs
 
 # ──────────────────────────────────────────────
 # 🛍️  Agentic RAG — Catalogue & Contracts Tool
@@ -51,6 +52,23 @@ migrate-history: ## Show migration history
 
 collect-data: ## Collect contracts data from CUAD
 	uv run python data_collect.py
+
+# ── Langfuse (self-hosted, Docker) ──────────
+
+LANGFUSE_COMPOSE = docker compose -f langfuse/docker-compose.yml
+
+langfuse-init: ## Generate langfuse/.env (secrets + project API keys); never overwrites
+	sh langfuse/init_env.sh
+
+langfuse-up: langfuse-init ## Start self-hosted Langfuse (UI: http://localhost:3000)
+	$(LANGFUSE_COMPOSE) up -d
+	@echo "Langfuse starting → http://localhost:3000 (sign up there; you join the project as owner)"
+
+langfuse-down: ## Stop self-hosted Langfuse (data kept in Docker volumes)
+	$(LANGFUSE_COMPOSE) down
+
+langfuse-logs: ## Follow Langfuse web + worker logs
+	$(LANGFUSE_COMPOSE) logs -f langfuse-web langfuse-worker
 
 # ── Evaluation (CUAD ground truth) ───────────
 

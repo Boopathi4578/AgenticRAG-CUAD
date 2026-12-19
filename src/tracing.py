@@ -23,9 +23,11 @@ def configure_langfuse() -> None:
     runs).  Subsequent calls are no-ops.
 
     Environment variables:
-        LANGFUSE_PUBLIC_KEY  – project public key (from cloud.langfuse.com)
+        LANGFUSE_PUBLIC_KEY  – project public key
         LANGFUSE_SECRET_KEY  – project secret key
-        LANGFUSE_HOST        – server URL (defaults to Langfuse Cloud)
+        LANGFUSE_BASE_URL    – server URL; defaults to the self-hosted instance
+                               at http://localhost:3000 (make langfuse-up).
+                               LANGFUSE_HOST is still accepted as a fallback.
     """
     global _configured
     if _configured:
@@ -33,19 +35,23 @@ def configure_langfuse() -> None:
 
     public_key = os.getenv("LANGFUSE_PUBLIC_KEY", "")
     secret_key = os.getenv("LANGFUSE_SECRET_KEY", "")
-    host = os.getenv("LANGFUSE_HOST", "https://cloud.langfuse.com")
+    base_url = (
+        os.getenv("LANGFUSE_BASE_URL")
+        or os.getenv("LANGFUSE_HOST")
+        or "http://localhost:3000"
+    )
 
     if not (public_key and secret_key):
         logger.warning(
             "LANGFUSE_PUBLIC_KEY and/or LANGFUSE_SECRET_KEY are not set. "
             "Traces will NOT be sent to Langfuse. "
-            "Add them to your .env file to enable cloud observability."
+            "Add them to your .env file to enable observability."
         )
 
     # Langfuse v4 reads LANGFUSE_* env vars automatically when calling
-    # get_client(); we call Langfuse(...) explicitly so we can pass host.
-    Langfuse(public_key=public_key, secret_key=secret_key, host=host)
-    logger.info("Langfuse client configured (host=%s)", host)
+    # get_client(); we call Langfuse(...) explicitly so the URL default lives here.
+    Langfuse(public_key=public_key, secret_key=secret_key, base_url=base_url)
+    logger.info("Langfuse client configured (base_url=%s)", base_url)
     _configured = True
 
 

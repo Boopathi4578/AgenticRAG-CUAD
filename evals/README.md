@@ -164,7 +164,8 @@ outputs, scores and trace id per item).
 
 In Langfuse, open **Datasets → cuad-retrieval / cuad-answer → Runs** to see and compare
 runs; click an item to jump to its trace. Credentials come from `LANGFUSE_PUBLIC_KEY`,
-`LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` (or `LANGFUSE_HOST`) in `.env`.
+`LANGFUSE_SECRET_KEY` and `LANGFUSE_BASE_URL` (or `LANGFUSE_HOST`) in `.env`. By default
+that is the self-hosted instance at http://localhost:3000; start it with `make langfuse-up`.
 
 ---
 
