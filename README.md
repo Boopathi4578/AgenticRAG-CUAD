@@ -39,6 +39,11 @@ An Agentic RAG application using **Pydantic AI**, **Langfuse**, **OpenAI**, and 
 │       └── 002_stage_2_metadata_filtering.py
 ├── src/
 │   ├── agent.py                # Pydantic AI agent + product & contract tools (search, discovery, context)
+│   ├── hybrid.py               # Keyword + vector contract search, RRF fusion
+│   ├── rerank.py               # Optional LLM reranking (RERANK_ENABLED)
+│   ├── citations.py            # Citation extraction + verification against stored text
+│   ├── memory.py               # Chat history → agent message history
+│   ├── run_limits.py           # Step cap with graceful fallback
 │   ├── database.py             # asyncpg pool, schema init, DB health check, migration helpers
 │   ├── ingestion.py            # CSV & contract ingestion, chunking, CUAD annotation assignment
 │   ├── models.py               # Pydantic dataclasses: ProductData, Deps, ContractAnnotation
@@ -164,9 +169,17 @@ The Pydantic AI agent (`src/agent.py`) uses `gpt-4o-mini` and works in a loop: i
 
 **Self-correction.** When a tool finds nothing (filters too strict, unknown or ambiguous contract name, chunk out of range) it raises `ModelRetry` with a hint, so the model fixes its call — for example by relaxing a filter or picking one of the listed contracts. After `TOOL_RETRIES` (2) attempts the hint comes back as a normal `NO RESULTS:` result, so the run never fails. When the closest match is further than `WEAK_MATCH_DISTANCE` (1.25 L2), results are prefixed with a `LOW RELEVANCE` warning so the agent can say nothing relevant was found instead of answering from unrelated text.
 
-**Hybrid contract search.** `retrieve_contracts` blends two rankings with Reciprocal Rank Fusion (k = 60): the 30 nearest chunks by embedding and the 30 best full-text matches (`tsv` column, English stemming, `ts_rank_cd`; migration `003`). Exact wording such as party names and defined legal terms is found even when the embedding misses it; a query with no searchable words falls back to vector-only.
+**Hybrid contract search.** `retrieve_contracts` blends two rankings with Reciprocal Rank Fusion (k = 60): the 30 nearest chunks by embedding and the 30 best full-text matches (`tsv` column, English stemming, `ts_rank_cd`; migration `003`). Exact wording such as party names and defined legal terms is found even when the embedding misses it; a query with no searchable words falls back to vector-only. On 41 cross-contract questions it raised precision@8 (top-8 chunks tagged with the asked clause type) from 0.409 (vector only) to 0.485.
+
+**Reranking (off by default).** With `RERANK_ENABLED=true`, searches across all contracts take the fused top 20 and let `gpt-4o-mini` order them before the top 8 return (`src/rerank.py`). It added +0.039 precision@8 (0.524) at roughly twice the cost of those searches; the answer eval can't measure it (almost every eval question names its contract), so it ships off.
 
 **Filtered vector search.** Filtered queries run with `SET LOCAL hnsw.iterative_scan = strict_order` (pgvector ≥ 0.8), so a selective filter still returns a full page of nearest neighbours instead of whatever survived the first HNSW candidate list. The retrieval eval uses the same helper.
+
+**Checked citations.** The agent answers in plain text; then one `gpt-4o-mini` call (`extract_citations`) cites each contract statement from the text the agent retrieved — document, chunk and a verbatim quote — and `verify_citations` checks every quote against the stored contract text (case, quote style, line breaks and `…` gaps ignored; a quote found in another chunk of the same contract has its `chunk_id` corrected). `run_agent_with_details` / `run_planned_agent` return them as `citations` (each with `verified`), the chat page lists them under 📎 Sources, and the answer eval scores `citation_verified_rate`. Citations are not part of the agent's own output on purpose: asked for a structured answer with citations, `gpt-4o-mini` read chunk after chunk (6.6–7.6 tool calls per question instead of 2.1).
+
+**Conversation memory.** `run_planned_agent(question, history=...)` passes the last 6 chat messages (plain text, 2,000 characters each, never tool output) to both the planner and the agent, so follow-ups such as "And does it have an exclusivity clause?" resolve. The chat page sends its conversation; **Clear Chat History** clears it.
+
+**Step cap.** Each agent run is limited to 8 model requests (`AGENT_REQUEST_LIMIT`). A run that hits it returns a short "couldn't finish within the step limit" answer with the tool calls it made (`capped: true`) instead of an error.
 
 Contract names and categories are cached in-process for 5 minutes. All tool calls are wrapped in **Langfuse observations** (`tool_*`); retries are recorded at `WARNING` level.
 
@@ -245,6 +258,14 @@ make eval-routing     # Tool routing: plan vs. clarify, intent, tools (49 labell
 | Faithfulness | LLM judge (gpt-4o-mini) | > 0.80 |
 
 Each run is recorded in Langfuse as a dataset run (Datasets → `cuad-retrieval` / `cuad-answer` → Runs) with every metric as a score, and saved to `evals/results/{mode}-YYYY-MM-DD_HH-MM-SS.json`. Add `--no-langfuse` to run locally only.
+
+---
+
+## Tests
+
+```bash
+uv run --env-file .env pytest -q   # database-backed tests skip without POSTGRES_SERVER_DSN
+```
 
 ---
 
