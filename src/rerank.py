@@ -13,7 +13,7 @@ RERANK_MODEL = "gpt-4o-mini"
 RERANK_CANDIDATES = 20
 # How much of each chunk the reranker reads; chunks average ~3,600 characters.
 RERANK_CHARS_PER_CHUNK = 1500
-RERANK_ENABLED = os.getenv("RERANK_ENABLED", "true").strip().lower() in (
+RERANK_ENABLED = os.getenv("RERANK_ENABLED", "false").strip().lower() in (
     "1",
     "true",
     "yes",
