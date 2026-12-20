@@ -18,6 +18,7 @@ from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 from src.database import database_connect, fetch_vector_search
 from src.hybrid import hybrid_contract_search
 from src.models import Deps
+from src.rerank import RERANK_CANDIDATES, RERANK_ENABLED, rerank_chunks
 from src.tracing import get_langfuse, observe
 
 logger = logging.getLogger("agentic_rag.agent")
@@ -486,15 +487,32 @@ def get_agent() -> Agent:
                         'Category auto-corrected to "%s" via fuzzy matching', category
                     )
 
-            # Meaning (vector) and exact wording (full-text) rankings, blended.
+            # Meaning (vector) and exact wording (full-text) rankings, blended. Across
+            # all contracts, a wider pool is reranked by the LLM before the top 8 return.
+            rerank = RERANK_ENABLED and not document_name
             rows = await hybrid_contract_search(
                 pool,
                 embedding_json,
                 search_query,
                 document_name=document_name,
                 category=category,
-                limit=RESULT_LIMIT,
+                limit=RERANK_CANDIDATES if rerank else RESULT_LIMIT,
             )
+            if rerank:
+                with get_langfuse().start_as_current_observation(
+                    name="rerank_contract_chunks",
+                    as_type="span",
+                    input={
+                        "query": search_query,
+                        "fused_ids": [r["contract_id"] for r in rows],
+                    },
+                ) as rerank_span:
+                    rows = await rerank_chunks(
+                        context.deps.openai, search_query, rows, top_n=RESULT_LIMIT
+                    )
+                    rerank_span.update(
+                        output={"reranked_ids": [r["contract_id"] for r in rows]}
+                    )
 
             logger.info(
                 '📊 [Metadata Filtering Results] Retrieved %d contract chunks (category="%s", document="%s")',
