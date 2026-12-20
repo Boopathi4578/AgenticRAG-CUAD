@@ -15,11 +15,12 @@ Cost control
 Default limit_per_category=10 keeps LLM calls manageable.
 Use --answer-limit 50 for a final benchmark run.
 """
+
 from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from evals.cuad_loader import load_annotations, sample_annotations
+from evals.cuad_loader import Annotation, load_annotations, sample_annotations
 from evals.langfuse_datasets import EvalItem, make_item_id
 
 # ---------------------------------------------------------------------------
@@ -43,9 +44,7 @@ NL_TEMPLATES: Dict[str, str] = {
     "Audit Rights": (
         "What audit or inspection rights do the parties have under {doc_short}?"
     ),
-    "Cap On Liability": (
-        "What is the maximum liability cap specified in {doc_short}?"
-    ),
+    "Cap On Liability": ("What is the maximum liability cap specified in {doc_short}?"),
     "Change Of Control": (
         "What happens under {doc_short} if one of the parties undergoes a change of control "
         "or acquisition?"
@@ -159,9 +158,7 @@ NL_TEMPLATES: Dict[str, str] = {
     ),
 }
 
-_DEFAULT_TEMPLATE = (
-    "Find and explain the {category} clause in {doc_short}."
-)
+_DEFAULT_TEMPLATE = "Find and explain the {category} clause in {doc_short}."
 
 
 # ---------------------------------------------------------------------------
@@ -203,6 +200,25 @@ def _doc_short(doc_name: str, max_len: int = 45) -> str:
 # ---------------------------------------------------------------------------
 # Dataset builder
 # ---------------------------------------------------------------------------
+
+
+def gold_passages(
+    annotations: List[Annotation], category: str, chosen: str
+) -> List[str]:
+    """All passages of one clause type in a contract: the sampled one first, the rest in order.
+
+    CUAD often labels several passages of the same type in a contract (e.g. each
+    party, each insurance requirement). An answer drawn from any of them is right,
+    so the judge sees them all, not only the one this question was sampled from.
+    """
+    others = sorted(
+        (a for a in annotations if a.category == category), key=lambda a: a.start_char
+    )
+    passages: List[str] = []
+    for text in [chosen, *(a.text for a in others)]:
+        if text.strip() and text not in passages:
+            passages.append(text)
+    return passages
 
 
 def build_answer_items(
@@ -247,7 +263,10 @@ def build_answer_items(
                     "category": ann.category,
                     "document_name": doc_name,
                 },
-                expected_output={"gold_text": ann.text},
+                expected_output={
+                    "gold_text": ann.text,
+                    "gold_texts": gold_passages(data[doc_name], ann.category, ann.text),
+                },
                 metadata={
                     "category": ann.category,
                     "document_name": doc_name,

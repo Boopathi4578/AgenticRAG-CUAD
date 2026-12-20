@@ -61,7 +61,7 @@ measuring both retrieval quality and answer quality.
 | `answer_cases.py` | Builds NL-question answer items (all 41 category templates) |
 | `langfuse_datasets.py` | Stable item ids + upsert of items into Langfuse Datasets |
 | `metrics.py` | Recall@K, Precision@K, MRR, nDCG — pure Python, no LLM — as a Langfuse evaluator |
-| `answer_evaluators.py` | `quality_judge` — one structured gpt-4o-mini call per case, returns two scores |
+| `answer_evaluators.py` | `quality_judge` — two gpt-4o-mini calls per case (correctness, faithfulness); `citation_check` |
 | `routing_cases.py` | 49 hand-labelled requests for the tool-routing eval (12 groups) |
 | `routing_evaluators.py` | Deterministic routing scores + clarification precision/recall |
 | `run_eval.py` | CLI runner on `Langfuse.run_experiment`, `--mode retrieval\|answer\|all\|routing` |
@@ -180,10 +180,12 @@ uploads it.
 
 | Metric | Rubric |
 |--------|--------|
-| Correctness | Lenient: paraphrases + partial quotes count |
+| Correctness | Lenient: paraphrases + partial quotes count. Judged against **every** passage CUAD labels with the asked clause type in that contract (`expected_output.gold_texts`), not only the sampled one |
 | Faithfulness | Strict: every claim must be in the retrieved context |
 
 Target: Correctness > 0.65, Faithfulness > 0.80
+
+**Why correctness uses every gold passage.** CUAD often labels several passages of one clause type in a contract (each party, each insurance requirement). With only the sampled passage as gold, correct answers drawn from the others were marked wrong. Re-judging the stored Tier 1 / Tier 2 answers with all passages moved correctness from 0.617 / 0.634 to 0.695 / 0.690; of answers an independent gpt-4o review had called "correct but from another passage", 72% now pass, while 73% of those it called real errors still fail. Faithfulness deliberately keeps the original prompt (one gold passage + context): judged alone over ~30k-character contexts, gpt-4o-mini flagged facts that were present (gpt-4o disagreed on 22 of 30). Re-running the judge on identical answers flips ~3% of scores, so treat differences under ~0.02 as noise.
 
 ---
 

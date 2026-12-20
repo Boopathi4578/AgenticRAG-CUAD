@@ -54,7 +54,7 @@ An Agentic RAG application using **Pydantic AI**, **Langfuse**, **OpenAI**, and 
 │   ├── answer_cases.py         # Answer eval items (41 NL question templates)
 │   ├── langfuse_datasets.py    # Upserts eval items into Langfuse Datasets
 │   ├── metrics.py              # Recall@K, Precision@K, MRR, nDCG (pure Python)
-│   ├── answer_evaluators.py    # LLM judge (quality_judge via gpt-4o-mini)
+│   ├── answer_evaluators.py    # LLM judge (correctness vs all gold passages, faithfulness) + citation check
 │   ├── run_eval.py             # Langfuse experiment runner (--mode retrieval|answer|all)
 │   └── results/                # Timestamped JSON eval snapshots
 └── data/
