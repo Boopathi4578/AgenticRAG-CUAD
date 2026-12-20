@@ -1,10 +1,10 @@
 import asyncio
 import logging
 import os
+import threading
 import time
 from collections.abc import Coroutine
 from typing import Any
-
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -21,6 +21,7 @@ load_dotenv()
 
 # Initialise Langfuse tracing client
 from src.tracing import configure_langfuse
+
 configure_langfuse()
 
 from estimate_tokens import (
@@ -32,28 +33,30 @@ from estimate_tokens import (
 )
 from src.agent import (
     get_contract_categories,
-    run_agent_with_details,
     search_contracts_direct,
     search_products_direct,
 )
 from src.database import check_db_status, initialize_database
 from src.ingestion import build_contracts_db, build_search_db
+from src.planner import build_clarified_question, run_planned_agent
+
+
+@st.cache_resource
+def _background_loop() -> asyncio.AbstractEventLoop:
+    """One event loop for the whole server process, running in a daemon thread.
+
+    Pydantic AI caches its HTTP client, which binds to the first event loop it is
+    used on. A fresh asyncio.run() per call closed that loop after the first chat
+    message, so every later agent run failed with "Event loop is closed".
+    """
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True, name="async-loop").start()
+    return loop
 
 
 def run_async(coro: Coroutine[Any, Any, Any]) -> Any:
-    """Safely runs an async coroutine within Streamlit's execution thread."""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-
-    if loop and loop.is_running():
-        import concurrent.futures
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            return executor.submit(lambda: asyncio.run(coro)).result()
-    else:
-        return asyncio.run(coro)
+    """Runs a coroutine on the shared background loop and waits for its result."""
+    return asyncio.run_coroutine_threadsafe(coro, _background_loop()).result()
 
 
 # --- Page Configuration ---
@@ -144,6 +147,34 @@ if "db_status" not in st.session_state:
     st.session_state.db_status = None
 if "last_status_check" not in st.session_state:
     st.session_state.last_status_check = 0
+# Set when the planner asked a question: {"original": <user's request>, "clarification": {...}}
+if "pending_clarification" not in st.session_state:
+    st.session_state.pending_clarification = None
+
+
+def render_plan(plan: dict[str, Any]) -> None:
+    """Shows the planner's decision (intent, data sources, tool path) in a collapsed panel."""
+    steps = plan.get("steps") or []
+    with st.expander(
+        f"🧭 Plan — intent: `{plan.get('intent')}` · {len(steps)} step(s)", expanded=False
+    ):
+        st.caption(plan.get("rationale", ""))
+        facts = []
+        if plan.get("domains"):
+            facts.append(f"**Sources:** {', '.join(plan['domains'])}")
+        if plan.get("contracts_mentioned"):
+            facts.append(f"**Contracts:** {', '.join(plan['contracts_mentioned'])}")
+        if plan.get("clause_categories"):
+            facts.append(f"**Categories:** {', '.join(plan['clause_categories'])}")
+        constraints = {
+            k: v for k, v in (plan.get("product_constraints") or {}).items() if v is not None
+        }
+        if constraints:
+            facts.append(f"**Product filters:** {constraints}")
+        if facts:
+            st.markdown(" · ".join(facts))
+        for i, step in enumerate(steps, 1):
+            st.markdown(f"{i}. `{step['tool']}` — {step['purpose']}")
 
 
 def refresh_db_status():
@@ -281,6 +312,7 @@ with st.sidebar:
     st.markdown("---")
     if st.button("🗑️ Clear Chat History", use_container_width=True):
         st.session_state.messages = []
+        st.session_state.pending_clarification = None
         st.rerun()
 
     st.caption(
@@ -355,9 +387,25 @@ with tab_chat:
             sample_query = "Are there any contracts or agreements related to sportswear, athletic endorsements, or shoe brands?"
 
     # Display past conversation history
-    for msg in st.session_state.messages:
+    clarification_choice = None
+    last_index = len(st.session_state.messages) - 1
+    for msg_index, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            if msg.get("clarification"):
+                clar = msg["clarification"]
+                st.caption(f"❓ Needs clarification: {clar.get('reason', '')}")
+                if msg_index == last_index and st.session_state.pending_clarification:
+                    option_cols = st.columns(len(clar["options"]))
+                    for opt_i, (col, option) in enumerate(zip(option_cols, clar["options"])):
+                        with col:
+                            if st.button(
+                                option, key=f"clar_{msg.get('id', 0)}_{opt_i}", width="stretch"
+                            ):
+                                clarification_choice = option
+                    st.caption("…or type your own answer below.")
+            if msg.get("plan"):
+                render_plan(msg["plan"])
             if msg.get("tool_calls"):
                 hist_total_chunks = 0
                 for tc in msg["tool_calls"]:
@@ -401,7 +449,18 @@ with tab_chat:
 
     # Handle chat input (either from user typing or clicking sample query button)
     user_prompt = st.chat_input("Ask about products, legal contracts, or both...")
-    active_prompt = sample_query or user_prompt
+    active_prompt = sample_query or clarification_choice or user_prompt
+
+    # What is sent to the agent: the user's words, or — when they are answering a
+    # clarification question — their original request plus that answer.
+    agent_prompt = active_prompt
+    pending = st.session_state.pending_clarification
+    if active_prompt and pending and not sample_query:
+        agent_prompt = build_clarified_question(
+            pending["original"], pending["clarification"], active_prompt
+        )
+    if active_prompt:
+        st.session_state.pending_clarification = None
 
     if active_prompt:
         # Append and display user message
@@ -419,7 +478,7 @@ with tab_chat:
             )
             start_time = time.time()
             try:
-                result = run_async(run_agent_with_details(active_prompt))
+                result = run_async(run_planned_agent(agent_prompt))
                 elapsed = time.time() - start_time
 
                 status_container.update(
@@ -431,8 +490,29 @@ with tab_chat:
                 output_text = result["output"]
                 tool_calls = result.get("tool_calls", [])
                 usage = result.get("usage", {})
+                plan = result.get("plan")
+                clarification = result.get("clarification")
+
+                if clarification:
+                    # Save the question and redraw so its option buttons render from history.
+                    st.session_state.pending_clarification = {
+                        "original": agent_prompt,
+                        "clarification": clarification,
+                    }
+                    st.session_state.messages.append(
+                        {
+                            "role": "assistant",
+                            "content": output_text,
+                            "clarification": clarification,
+                            "usage": usage,
+                            "id": msg_id + 1,
+                        }
+                    )
+                    st.rerun()
 
                 st.markdown(output_text)
+                if plan:
+                    render_plan(plan)
 
                 # Show tool execution details
                 if tool_calls:
@@ -485,6 +565,7 @@ with tab_chat:
                         "role": "assistant",
                         "content": output_text,
                         "tool_calls": tool_calls,
+                        "plan": plan,
                         "usage": usage,
                         "id": msg_id + 1,
                     }

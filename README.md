@@ -38,7 +38,7 @@ An Agentic RAG application using **Pydantic AI**, **Langfuse**, **OpenAI**, and 
 │       ├── 001_stage_1_initial_schema.py
 │       └── 002_stage_2_metadata_filtering.py
 ├── src/
-│   ├── agent.py                # Pydantic AI agent + retrieve_products / retrieve_contracts tools
+│   ├── agent.py                # Pydantic AI agent + product & contract tools (search, discovery, context)
 │   ├── database.py             # asyncpg pool, schema init, DB health check, migration helpers
 │   ├── ingestion.py            # CSV & contract ingestion, chunking, CUAD annotation assignment
 │   ├── models.py               # Pydantic dataclasses: ProductData, Deps, ContractAnnotation
@@ -152,16 +152,21 @@ uv run python main.py search "Show termination clauses for franchise agreements"
 
 ## Agent & Tools
 
-The Pydantic AI agent (`src/agent.py`) uses `gpt-4o-mini` and has two retrieval tools:
+The Pydantic AI agent (`src/agent.py`) uses `gpt-4o-mini` and works in a loop: it finds out what exists, narrows the search, checks what came back and searches again before answering.
 
 | Tool | Description |
 |---|---|
-| `retrieve_products` | Vector similarity search on the `products` table (top-8 by Euclidean distance) |
-| `retrieve_contracts` | Vector similarity search on the `contracts` table with optional `category` metadata filter (GIN-indexed array containment) and fuzzy category auto-correction |
+| `retrieve_products` | Semantic product search with optional structured filters: `min_price_inr`, `max_price_inr`, `brand`, `gender` (Men/Women also include Unisex), `color`, `limit` (≤ 20). Results include brand, gender, price and colour |
+| `list_contracts` | Finds contracts by company/party name or title words (e.g. "Lime Energy distributor") and/or by a clause category they contain; returns exact `document_name`s with their tagged categories |
+| `list_contract_categories` | Lists every CUAD clause category in the DB with how many contracts contain it |
+| `retrieve_contracts` | Semantic search over contract chunks, optionally restricted to one `document_name` and/or one clause `category` (GIN-indexed array containment, with fuzzy category auto-correction) |
+| `get_chunk_context` | Reads a chunk with its neighbours (window 1–3) when a clause is cut off or refers to text not yet seen |
 
-The `retrieve_contracts` tool auto-resolves category strings (case-insensitive + fuzzy difflib matching) to valid CUAD categories before querying, preventing zero-result misses from LLM spelling variation.
+**Self-correction.** When a tool finds nothing (filters too strict, unknown or ambiguous contract name, chunk out of range) it raises `ModelRetry` with a hint, so the model fixes its call — for example by relaxing a filter or picking one of the listed contracts. After `TOOL_RETRIES` (2) attempts the hint comes back as a normal `NO RESULTS:` result, so the run never fails. When the closest match is further than `WEAK_MATCH_DISTANCE` (1.25 L2), results are prefixed with a `LOW RELEVANCE` warning so the agent can say nothing relevant was found instead of answering from unrelated text.
 
-All tool calls are wrapped in **Langfuse observations** so every retrieval span is visible in the Langfuse dashboard.
+**Filtered vector search.** Filtered queries run with `SET LOCAL hnsw.iterative_scan = strict_order` (pgvector ≥ 0.8), so a selective filter still returns a full page of nearest neighbours instead of whatever survived the first HNSW candidate list. The retrieval eval uses the same helper.
+
+Contract names and categories are cached in-process for 5 minutes. All tool calls are wrapped in **Langfuse observations** (`tool_*`); retries are recorded at `WARNING` level.
 
 ---
 
@@ -271,6 +276,6 @@ Every agent run, tool call, and direct retrieval is traced via **Langfuse v4**:
 - `@observe(name="run_agent_with_details", as_type="agent")` — top-level agent span
 - `@observe(name="search_products_direct", as_type="retriever")` — direct product search
 - `@observe(name="search_contracts_direct", as_type="retriever")` — direct contract search
-- Tool-level observations for `retrieve_products` and `retrieve_contracts`
+- Tool-level observations for every agent tool (`tool_retrieve_products`, `tool_retrieve_contracts`, `tool_list_contracts`, `tool_list_contract_categories`, `tool_get_chunk_context`)
 
 Configure `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, and `LANGFUSE_HOST` in `.env` to enable cloud observability. Traces flush automatically on shutdown via `flush_langfuse()`.

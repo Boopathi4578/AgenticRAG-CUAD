@@ -50,7 +50,7 @@ requires-dist = [
     { name = "langfuse", specifier = ">=4.15.4" },
     { name = "openai", specifier = ">=1.0.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
-    { name = "pydantic-ai", specifier = ">=0.0.1" },
+    { name = "pydantic-ai", specifier = ">=2.44.0" },
     { name = "pydantic-core", specifier = ">=2.0.0" },
     { name = "streamlit", specifier = ">=1.63.0" },
     { name = "tiktoken", specifier = ">=0.7.0" },

@@ -27,8 +27,17 @@ DB_SCHEMA = load_db_schema()
 @asynccontextmanager
 async def database_connect(
     create_db: bool = False,
+    *,
+    min_size: int = 10,
+    max_size: int = 10,
 ) -> AsyncGenerator[asyncpg.Pool, None]:
-    """Establishes and yields a PostgreSQL pool connection."""
+    """Establishes and yields a PostgreSQL pool connection.
+
+    The defaults (10/10, asyncpg's own) suit long jobs such as ingestion. Code that
+    opens a pool per request should ask for a small one: every open pool holds
+    `min_size` connections, and Postgres allows only `max_connections` (100 by
+    default) in total, so many concurrent requests with full-size pools run out.
+    """
     server_dsn = os.getenv(
         "POSTGRES_SERVER_DSN", "postgresql://postgres:postgres@localhost:5432"
     )
@@ -49,7 +58,9 @@ async def database_connect(
         finally:
             await conn.close()
 
-    pool = await asyncpg.create_pool(f"{server_dsn}/{database}")
+    pool = await asyncpg.create_pool(
+        f"{server_dsn}/{database}", min_size=min_size, max_size=max_size
+    )
     try:
         yield pool
     finally:

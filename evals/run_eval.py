@@ -71,7 +71,7 @@ from evals import answer_cases, retrieval_cases
 from evals.answer_evaluators import quality_judge
 from evals.langfuse_datasets import EvalItem, sync_dataset
 from evals.metrics import make_retrieval_evaluator
-from src.agent import run_agent_with_details
+from src.agent import fetch_vector_search, run_agent_with_details
 from src.database import database_connect
 from src.tracing import flush_langfuse, get_langfuse
 
@@ -81,6 +81,10 @@ RESULTS_DIR = Path(__file__).parent / "results"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 T = TypeVar("T")
+
+# Agent tools whose results are contract text the answer may draw on; the judge's
+# faithfulness check needs all of it, not just the first search.
+CONTRACT_TEXT_TOOLS = {"retrieve_contracts", "get_chunk_context"}
 
 # ---------------------------------------------------------------------------
 # Retrieval SQL (same queries as production retrieve_contracts)
@@ -150,9 +154,12 @@ def make_retrieval_task(pool, bridge: _MainLoopBridge, k: int):
         emb_json = pydantic_core.to_json(embedding.data[0].embedding).decode()
 
         if inp.get("category"):
-            rows = await bridge.run(pool.fetch(_SQL_WITH_CAT, emb_json, k, inp["category"]))
+            query = fetch_vector_search(
+                pool, _SQL_WITH_CAT, emb_json, k, inp["category"], filtered=True
+            )
         else:
-            rows = await bridge.run(pool.fetch(_SQL_NO_CAT, emb_json, k))
+            query = fetch_vector_search(pool, _SQL_NO_CAT, emb_json, k, filtered=False)
+        rows = await bridge.run(query)
 
         return [
             {
@@ -180,7 +187,7 @@ async def answer_task(*, item: Any, **kwargs: Any) -> Dict[str, str]:
     retrieved_context = "\n\n---\n\n".join(
         tc["result"]
         for tc in result.get("tool_calls", [])
-        if tc.get("result") and tc.get("tool_name") == "retrieve_contracts"
+        if tc.get("result") and tc.get("tool_name") in CONTRACT_TEXT_TOOLS
     )
     return {"answer_text": result["output"], "retrieved_context": retrieved_context}
 
