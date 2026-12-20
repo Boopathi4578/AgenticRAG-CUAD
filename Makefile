@@ -1,6 +1,6 @@
 .PHONY: help dev backend-build backend-contracts backend-search \
        lint clean \
-       eval-smoke eval-retrieval eval-answer eval-full
+       eval-smoke eval-retrieval eval-answer eval-full eval-routing eval-routing-full
 
 # ──────────────────────────────────────────────
 # 🛍️  Agentic RAG — Catalogue & Contracts Tool
@@ -66,6 +66,12 @@ eval-answer: ## Answer eval: correctness + faithfulness via LLM judge  (10 cases
 eval-full: ## Full benchmark: retrieval (50/cat) then answer eval (10/cat)
 	uv run python -m evals.run_eval --mode all --limit 50 --answer-limit 10
 
+eval-routing: ## Routing eval: planner decision/intent/tools on 49 labelled requests (planner only, no DB)
+	uv run python -m evals.run_eval --mode routing --routing-level plan
+
+eval-routing-full: ## Routing eval with the full agent: also scores tools actually called + tool budget
+	uv run python -m evals.run_eval --mode routing --routing-level full
+
 # ── Utilities ─────────────────────────────────
 
 lint: ## Run basic Python lint checks
@@ -87,6 +93,8 @@ lint: ## Run basic Python lint checks
 	uv run python -m py_compile evals/langfuse_datasets.py
 	uv run python -m py_compile evals/answer_evaluators.py
 	uv run python -m py_compile evals/run_eval.py
+	uv run python -m py_compile evals/routing_cases.py
+	uv run python -m py_compile evals/routing_evaluators.py
 
 clean: ## Remove Python caches and bytecode
 	find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true

@@ -228,6 +228,7 @@ make eval-smoke       # 5 retrieval cases, no LLM, fast sanity check
 make eval-retrieval   # Recall@K / Precision@K / MRR / nDCG (limit=50/category)
 make eval-answer      # Correctness + Faithfulness via LLM judge (10/category)
 make eval-full        # Full benchmark: retrieval + answer
+make eval-routing     # Tool routing: plan vs. clarify, intent, tools (49 labelled requests)
 ```
 
 ### Metrics targets
@@ -263,6 +264,8 @@ make eval-smoke         Smoke test: 5 retrieval cases, no LLM
 make eval-retrieval     Full retrieval benchmark
 make eval-answer        Answer quality eval (LLM judge)
 make eval-full          Full benchmark: retrieval + answer
+make eval-routing       Routing eval: planner decision/intent/tools
+make eval-routing-full  Routing eval with the full agent (tools actually called)
 make lint               Compile-check all Python source files
 make clean              Remove __pycache__ and .pyc files
 ```

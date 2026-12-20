@@ -10,6 +10,12 @@ Modes
 
   all         Runs retrieval then answer in sequence.
 
+  routing     Tool-routing eval on hand-labelled requests (evals/routing_cases.py):
+              plan vs. clarify, intent, data sources, first tool, required tools.
+              --routing-level plan   planner only (1 LLM call per case, no DB)
+              --routing-level full   planner + agent; also scores the tools actually
+                                     called and the tool-call budget
+
 What happens in Langfuse (when LANGFUSE_* keys are set)
 ───────────────────────────────────────────────────────
   1. Cases are upserted into a Langfuse Dataset ("cuad-retrieval" or
@@ -38,6 +44,11 @@ Quick start
 
   # Same, but nothing sent to Langfuse
   uv run python -m evals.run_eval --mode retrieval --no-langfuse
+
+  # Routing eval: planner only, then the full agent on just the ambiguous cases
+  uv run python -m evals.run_eval --mode routing
+  uv run python -m evals.run_eval --mode routing --routing-level full \
+      --groups needs_clarification,clarified_followup
 """
 from __future__ import annotations
 
@@ -67,11 +78,13 @@ import pydantic_core
 from langfuse import Evaluation
 from langfuse.openai import AsyncOpenAI
 
-from evals import answer_cases, retrieval_cases
+from evals import answer_cases, retrieval_cases, routing_cases
 from evals.answer_evaluators import quality_judge
 from evals.langfuse_datasets import EvalItem, sync_dataset
 from evals.metrics import make_retrieval_evaluator
+from evals.routing_evaluators import routing_evaluator, routing_run_scores
 from src.agent import fetch_vector_search, run_agent_with_details
+from src.planner import NeedsClarification, plan_query, run_planned_agent
 from src.database import database_connect
 from src.tracing import flush_langfuse, get_langfuse
 
@@ -192,6 +205,53 @@ async def answer_task(*, item: Any, **kwargs: Any) -> Dict[str, str]:
     return {"answer_text": result["output"], "retrieved_context": retrieved_context}
 
 
+def _routing_output(
+    level: str,
+    plan: Optional[Dict[str, Any]],
+    clarification: Optional[Dict[str, Any]],
+    tool_calls: Optional[List[str]] = None,
+    answer: str = "",
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "level": level,
+        "decision": "clarify" if clarification else "plan",
+        "clarification_question": (clarification or {}).get("question"),
+        "intent": (plan or {}).get("intent"),
+        "domains": (plan or {}).get("domains") or [],
+        "planned_tools": [s["tool"] for s in (plan or {}).get("steps") or []],
+        "product_constraints": {
+            k: v for k, v in ((plan or {}).get("product_constraints") or {}).items() if v is not None
+        },
+    }
+    if level == "full":
+        out["tool_calls"] = tool_calls or []
+        out["answer"] = answer[:1000]
+    return out
+
+
+def make_routing_task(level: str):
+    """Planner only ("plan") or the whole planned agent ("full")."""
+
+    async def routing_task(*, item: Any, **kwargs: Any) -> Dict[str, Any]:
+        question = _item_input(item)["question"]
+        if level == "plan":
+            decision, _ = await plan_query(question)
+            if isinstance(decision, NeedsClarification):
+                return _routing_output(level, None, decision.model_dump())
+            return _routing_output(level, decision.model_dump(), None)
+
+        result = await run_planned_agent(question)
+        return _routing_output(
+            level,
+            result.get("plan"),
+            result.get("clarification"),
+            [tc["tool_name"] for tc in result.get("tool_calls", [])],
+            result.get("output", ""),
+        )
+
+    return routing_task
+
+
 # ---------------------------------------------------------------------------
 # Run-level evaluator
 # ---------------------------------------------------------------------------
@@ -230,6 +290,8 @@ async def _run_experiment(
     run_metadata: Dict[str, str],
     use_langfuse: bool,
     concurrency: int,
+    run_evaluators: Optional[List[Any]] = None,
+    description: Optional[str] = None,
 ) -> Any:
     lf = get_langfuse()
 
@@ -247,11 +309,11 @@ async def _run_experiment(
         lf.run_experiment,
         name=dataset_name,
         run_name=run_name,
-        description=f"CUAD {mode} eval",
+        description=description or f"CUAD {mode} eval",
         data=data,
         task=task,
         evaluators=evaluators,
-        run_evaluators=[mean_scores],
+        run_evaluators=[mean_scores, *(run_evaluators or [])],
         max_concurrency=concurrency,
         metadata=run_metadata,
     )
@@ -344,6 +406,59 @@ async def run_answer_eval(
 
     _report(result, mode="answer", save=save_results)
     return {"mode": "answer", "case_count": len(items), "url": result.dataset_run_url}
+
+
+async def run_routing_eval(
+    level: str,
+    groups: Optional[List[str]],
+    save_results: bool,
+    use_langfuse: bool,
+    concurrency: int,
+) -> Dict[str, Any]:
+    items = routing_cases.build_routing_items(groups)
+    if not items:
+        logger.warning("No routing cases match groups=%s", groups)
+        return {"mode": "routing", "case_count": 0}
+    logger.info("Routing eval — level=%s  cases=%d  groups=%s", level, len(items), groups or "all")
+
+    result = await _run_experiment(
+        mode=f"routing-{level}",
+        dataset_name=routing_cases.DATASET_NAME,
+        dataset_description=routing_cases.DATASET_DESCRIPTION,
+        items=items,
+        task=make_routing_task(level),
+        evaluators=[routing_evaluator],
+        run_evaluators=[routing_run_scores],
+        run_metadata={
+            "level": level,
+            "groups": ",".join(groups) if groups else "all",
+            "planner_model": os.getenv("PLANNER_MODEL", "openai:gpt-4o"),
+        },
+        use_langfuse=use_langfuse,
+        concurrency=concurrency,
+        description=f"Tool-routing eval ({level})",
+    )
+
+    _report(result, mode=f"routing-{level}", save=save_results)
+    _report_routing_failures(result)
+    return {"mode": f"routing-{level}", "case_count": len(items), "url": result.dataset_run_url}
+
+
+def _report_routing_failures(result: Any) -> None:
+    """Lists every case with a failed check, with the reason, so fixes are obvious."""
+    lines = []
+    for r in result.item_results:
+        failed = [
+            ev for ev in r.evaluations
+            if ev.name != "tool_calls" and isinstance(ev.value, (int, float)) and ev.value < 1.0
+        ]
+        if failed:
+            question = _item_input(r.item)["question"].replace("\n", " | ")
+            lines.append(f"  ✗ {question}")
+            lines.extend(f"      {ev.name}: {ev.comment}" for ev in failed)
+    print("\nRouting failures" if lines else "\nRouting failures: none")
+    if lines:
+        print("\n".join(lines))
 
 
 # ---------------------------------------------------------------------------
@@ -442,7 +557,7 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--mode",
-        choices=["retrieval", "answer", "all"],
+        choices=["retrieval", "answer", "all", "routing"],
         default="retrieval",
         help="Evaluation mode (default: retrieval)",
     )
@@ -496,6 +611,19 @@ def _parse_args() -> argparse.Namespace:
         help="Max cases run at once (default: 8; each answer case opens its own DB pool)",
     )
     p.add_argument(
+        "--routing-level",
+        choices=["plan", "full"],
+        default="plan",
+        dest="routing_level",
+        help="Routing eval: planner only (plan, default) or planner + agent (full)",
+    )
+    p.add_argument(
+        "--groups",
+        default=None,
+        metavar="G1,G2",
+        help="Routing eval: only these case groups, e.g. needs_clarification,out_of_scope",
+    )
+    p.add_argument(
         "--no-save",
         action="store_true",
         help="Skip saving JSON snapshot to evals/results/",
@@ -531,6 +659,17 @@ async def _main(args: argparse.Namespace, use_langfuse: bool) -> None:
                 categories=categories,
                 limit=args.answer_limit,
                 smoke=args.smoke,
+                save_results=save,
+                use_langfuse=use_langfuse,
+                concurrency=args.concurrency,
+            )
+        )
+
+    if args.mode == "routing":
+        summaries.append(
+            await run_routing_eval(
+                level=args.routing_level,
+                groups=[g.strip() for g in args.groups.split(",")] if args.groups else None,
                 save_results=save,
                 use_langfuse=use_langfuse,
                 concurrency=args.concurrency,
