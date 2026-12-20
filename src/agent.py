@@ -15,7 +15,7 @@ from langfuse.openai import AsyncOpenAI
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 
-from src.database import database_connect
+from src.database import database_connect, fetch_vector_search
 from src.models import Deps
 from src.tracing import get_langfuse, observe
 
@@ -70,25 +70,6 @@ async def _embed(openai: AsyncOpenAI, text: str) -> str:
     """Embeds text and returns it in the JSON form pgvector accepts as a parameter."""
     embedding = await openai.embeddings.create(input=text, model=EMBEDDING_MODEL)
     return pydantic_core.to_json(embedding.data[0].embedding).decode()
-
-
-async def fetch_vector_search(
-    pool: asyncpg.Pool, sql: str, *params: Any, filtered: bool
-) -> list[asyncpg.Record]:
-    """Runs a nearest-neighbour query.
-
-    With a WHERE filter, a plain HNSW scan only looks at its first ~40 candidates and
-    drops the ones the filter rejects, so a selective filter can return fewer rows than
-    exist (or none). pgvector >= 0.8 can keep scanning until LIMIT is filled.
-    """
-    if not filtered:
-        return await pool.fetch(sql, *params)
-    async with pool.acquire() as conn, conn.transaction():
-        try:
-            await conn.execute("SET LOCAL hnsw.iterative_scan = strict_order")
-        except asyncpg.PostgresError:
-            logger.debug("hnsw.iterative_scan unavailable (pgvector < 0.8)")
-        return await conn.fetch(sql, *params)
 
 
 def _retry_or_report(context: RunContext[Deps], message: str) -> str:
