@@ -19,6 +19,7 @@ from src.database import database_connect, fetch_vector_search
 from src.hybrid import hybrid_contract_search
 from src.models import Deps
 from src.rerank import RERANK_CANDIDATES, RERANK_ENABLED, rerank_chunks
+from src.run_limits import run_with_step_cap
 from src.tracing import get_langfuse, observe
 
 logger = logging.getLogger("agentic_rag.agent")
@@ -42,6 +43,16 @@ WEAK_MATCH_DISTANCE = 1.25
 # concurrent cases that is at most 24 connections, instead of 80 with asyncpg's
 # default pool of 10 (Postgres allows 100 by default).
 REQUEST_POOL_SIZE = {"min_size": 1, "max_size": 3}
+
+# Most questions need 2–4 model requests; past 8 the agent is going in circles.
+AGENT_REQUEST_LIMIT = 8
+STEP_LIMIT_ANSWER = Answer(
+    answer=(
+        "I couldn't finish this within the step limit. Please narrow the question, "
+        "for example by naming the contract."
+    ),
+    citations=[],
+)
 
 ProductGender = Literal["Men", "Women", "Unisex", "Kids"]
 
@@ -748,19 +759,31 @@ async def run_agent_with_details(question: str) -> dict[str, Any]:
 
     async with database_connect(False, **REQUEST_POOL_SIZE) as pool:
         deps = Deps(openai=openai, pool=pool)
-        agent_instance = get_agent()
-        run_result = await agent_instance.run(question, deps=deps)
-        citations = await verify_citations(pool, run_result.output.citations)
+        run = await run_with_step_cap(
+            get_agent(),
+            question,
+            deps=deps,
+            message_history=None,
+            request_limit=AGENT_REQUEST_LIMIT,
+            fallback=STEP_LIMIT_ANSWER,
+        )
+        citations = await verify_citations(pool, run.output.citations)
 
-    output_text = run_result.output.answer
-    usage = run_result.usage
+    if run.capped:
+        logger.warning(
+            'Agent hit the %d-request cap for question="%s"',
+            AGENT_REQUEST_LIMIT,
+            question,
+        )
+    output_text = run.output.answer
+    usage = run.usage
 
     # Extract tool calls and return data.   
     tool_calls: list[dict[str, Any]] = []
     output_tool_names = {"final_result"}
     call_map: dict[str, dict[str, Any]] = {}  
 
-    for msg in run_result.all_messages():   
+    for msg in run.messages:   
         if hasattr(msg, "parts"):
             for part in msg.parts:
                 # The structured answer arrives as a call to an output tool: plumbing,
@@ -818,6 +841,7 @@ async def run_agent_with_details(question: str) -> dict[str, Any]:
     lf.update_current_span(
         metadata={
             "model": "openai:gpt-4o-mini",
+            "capped": run.capped,
             "tool_calls_count": len(tool_calls),
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
@@ -830,6 +854,7 @@ async def run_agent_with_details(question: str) -> dict[str, Any]:
         "citations": citations,
         "tool_calls": tool_calls,
         "usage": usage_dict,
+        "capped": run.capped,
     }
 
 

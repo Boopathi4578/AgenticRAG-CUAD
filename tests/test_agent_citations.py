@@ -43,3 +43,19 @@ def test_answer_text_and_verified_citations_returned():
     assert [c["verified"] for c in result["citations"]] == [True, False]
     # The structured-output call is plumbing, not a retrieval step.
     assert result["tool_calls"] == []
+
+
+@needs_db
+def test_endless_tool_use_is_capped_with_fallback_answer():
+    def never_finishes(messages, info):
+        return ModelResponse(parts=[ToolCallPart("list_contract_categories", {})])
+
+    with get_agent().override(model=FunctionModel(never_finishes)):
+        result = asyncio.run(run_agent_with_details("Loop forever"))
+
+    assert result["capped"] is True
+    assert result["output"].startswith("I couldn't finish this within the step limit")
+    assert result["citations"] == []
+    assert (
+        len(result["tool_calls"]) == 8
+    )  # each of the 8 allowed requests called a tool
