@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai import Agent, ModelRetry, RunContext
 
 from src.agent import run_agent_with_details
+from src.memory import to_model_messages
 from src.tracing import get_langfuse, observe
 
 logger = logging.getLogger("agentic_rag.planner")
@@ -247,9 +248,13 @@ def _merge_usage(a: dict[str, int], b: dict[str, int]) -> dict[str, int]:
 
 
 @observe(name="plan_query", as_type="chain")
-async def plan_query(question: str) -> tuple[QueryPlan | NeedsClarification, dict[str, int]]:
-    """Runs the planner alone. Returns its decision and token usage."""
-    result = await get_planner().run(question)
+async def plan_query(
+    question: str, history: list[dict[str, Any]] | None = None
+) -> tuple[QueryPlan | NeedsClarification, dict[str, int]]:
+    """Runs the planner alone, with the recent conversation. Returns its decision and token usage."""
+    result = await get_planner().run(
+        question, message_history=to_model_messages(history) or None
+    )
     decision = result.output
     get_langfuse().update_current_span(
         input={"question": question},
@@ -260,8 +265,13 @@ async def plan_query(question: str) -> tuple[QueryPlan | NeedsClarification, dic
 
 
 @observe(name="run_planned_agent", as_type="agent")
-async def run_planned_agent(question: str) -> dict[str, Any]:
+async def run_planned_agent(
+    question: str, history: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """Plan first, then either ask the user, reply directly, or run the retrieval agent.
+
+    `history` is the recent chat as {"role", "content"} dicts (oldest first); the planner
+    and the retrieval agent both see it, so follow-up questions resolve.
 
     Returns the same keys as run_agent_with_details (output, tool_calls, usage) plus:
         plan:          QueryPlan as a dict, or None
@@ -270,14 +280,14 @@ async def run_planned_agent(question: str) -> dict[str, Any]:
     lf = get_langfuse()
     lf.set_current_trace_io(input={"question": question})
 
-    decision, plan_usage = await plan_query(question)
+    decision, plan_usage = await plan_query(question, history)
 
     if isinstance(decision, NeedsClarification) and CLARIFIED_MARKER in question:
         # Already asked once and the planner still won't commit (the output validator
         # retried it). Never ask twice: let the retrieval agent work from the clarified
         # question without a plan.
         logger.warning("Planner re-asked after clarification; running agent without a plan")
-        details = await run_agent_with_details(question)
+        details = await run_agent_with_details(question, history=history)
         lf.set_current_trace_io(input={"question": question}, output={"answer": details["output"]})
         return {
             **details,
@@ -323,7 +333,7 @@ async def run_planned_agent(question: str) -> dict[str, Any]:
         "[Plan from the planner: follow it, but adapt if the tool results show it is wrong]\n"
         f"{format_plan_for_agent(plan)}"
     )
-    details = await run_agent_with_details(guided_question)
+    details = await run_agent_with_details(guided_question, history=history)
 
     # The inner run overwrites the trace input with the guided prompt; restore the user's words.
     lf.set_current_trace_io(input={"question": question}, output={"answer": details["output"]})

@@ -477,6 +477,11 @@ with tab_chat:
         st.session_state.pending_clarification = None
 
     if active_prompt:
+        # Earlier turns (before this question) go to the planner and agent as memory.
+        history = [
+            {"role": m["role"], "content": m["content"]}
+            for m in st.session_state.messages
+        ]
         # Append and display user message
         msg_id = len(st.session_state.messages) + 1
         st.session_state.messages.append(
@@ -492,7 +497,7 @@ with tab_chat:
             )
             start_time = time.time()
             try:
-                result = run_async(run_planned_agent(agent_prompt))
+                result = run_async(run_planned_agent(agent_prompt, history=history))
                 elapsed = time.time() - start_time
 
                 status_container.update(

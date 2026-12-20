@@ -14,9 +14,10 @@ from langfuse.openai import AsyncOpenAI
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 
-from src.citations import Answer, normalize_doc_name, verify_citations
+from src.citations import extract_citations, normalize_doc_name, verify_citations
 from src.database import database_connect, fetch_vector_search
 from src.hybrid import hybrid_contract_search
+from src.memory import to_model_messages
 from src.models import Deps
 from src.rerank import RERANK_CANDIDATES, RERANK_ENABLED, rerank_chunks
 from src.run_limits import run_with_step_cap
@@ -46,13 +47,12 @@ REQUEST_POOL_SIZE = {"min_size": 1, "max_size": 3}
 
 # Most questions need 2–4 model requests; past 8 the agent is going in circles.
 AGENT_REQUEST_LIMIT = 8
-STEP_LIMIT_ANSWER = Answer(
-    answer=(
-        "I couldn't finish this within the step limit. Please narrow the question, "
-        "for example by naming the contract."
-    ),
-    citations=[],
+STEP_LIMIT_ANSWER = (
+    "I couldn't finish this within the step limit. Please narrow the question, "
+    "for example by naming the contract."
 )
+# Tools whose results are contract text that answers can be cited from.
+CONTRACT_TEXT_TOOLS = ("retrieve_contracts", "get_chunk_context")
 
 ProductGender = Literal["Men", "Women", "Unisex", "Kids"]
 
@@ -315,10 +315,8 @@ before you answer.
   refers to definitions or sections you have not seen.
 
 ## Answering
-- Answer only from retrieved text. Pages are approximate.
-- Return the answer and, for every contract fact, a citation with the exact
-  document_name, chunk_id and a short verbatim quote from that chunk (copy the words;
-  use … to skip text). Product answers need no citations.
+- Answer only from retrieved text. Cite contracts by document name and chunk (pages
+  are approximate).
 - If a tool reports LOW RELEVANCE or NO RESULTS, say you could not find it rather than
   guessing.
 - If the question spans both sources, use both.
@@ -338,7 +336,9 @@ def get_agent() -> Agent:
     agent = Agent(
         "openai:gpt-4o-mini",
         deps_type=Deps,
-        output_type=Answer,
+        # Plain-text answers: asking gpt-4o-mini for a structured answer with citations
+        # (output tool or native JSON) made it read chunk after chunk, 6.6-7.6 tool
+        # calls per question instead of 2.1. Citations are extracted afterwards.
         instructions=SYSTEM_PROMPT,
     )
 
@@ -747,8 +747,54 @@ async def run_agent(question: str) -> str:
     return details["output"]
 
 
+def _collect_tool_calls(messages: list[Any]) -> list[dict[str, Any]]:
+    """Pairs each tool call in a run with its result, in call order."""
+    tool_calls: list[dict[str, Any]] = []
+    call_map: dict[str, dict[str, Any]] = {}
+    for msg in messages:
+        if not hasattr(msg, "parts"):
+            continue
+        for part in msg.parts:
+            if isinstance(part, ToolCallPart):
+                tool_data = {
+                    "tool_name": part.tool_name,
+                    "args": part.args if isinstance(part.args, dict) else {},
+                    "tool_call_id": getattr(part, "tool_call_id", None),
+                    "result": None,
+                }
+                if isinstance(part.args, str):
+                    try:
+                        tool_data["args"] = json.loads(part.args)
+                    except Exception:
+                        tool_data["args"] = {"raw": part.args}
+                tool_calls.append(tool_data)
+                if tool_data["tool_call_id"]:
+                    call_map[tool_data["tool_call_id"]] = tool_data
+            elif isinstance(part, ToolReturnPart):
+                call_id = getattr(part, "tool_call_id", None)
+                if call_id and call_id in call_map:
+                    call_map[call_id]["result"] = part.content
+                else:
+                    for tc in reversed(tool_calls):
+                        if tc["tool_name"] == part.tool_name and tc["result"] is None:
+                            tc["result"] = part.content
+                            break
+    return tool_calls
+
+
+def contract_passages(tool_calls: list[dict[str, Any]]) -> str:
+    """The contract text the agent retrieved, with chunk headings, for citing."""
+    return "\n\n".join(
+        tc["result"]
+        for tc in tool_calls
+        if tc["tool_name"] in CONTRACT_TEXT_TOOLS and isinstance(tc.get("result"), str)
+    )
+
+
 @observe(name="run_agent_with_details", as_type="agent")
-async def run_agent_with_details(question: str) -> dict[str, Any]:
+async def run_agent_with_details(
+    question: str, history: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """Executes the Pydantic AI agent and returns answer, tool execution trace, and usage."""
     logger.info('Starting agent execution for question="%s"', question)
 
@@ -763,11 +809,16 @@ async def run_agent_with_details(question: str) -> dict[str, Any]:
             get_agent(),
             question,
             deps=deps,
-            message_history=None,
+            message_history=to_model_messages(history) or None,
             request_limit=AGENT_REQUEST_LIMIT,
             fallback=STEP_LIMIT_ANSWER,
         )
-        citations = await verify_citations(pool, run.output.citations)
+        tool_calls = _collect_tool_calls(run.messages)
+        citations: list[dict[str, Any]] = []
+        passages = contract_passages(tool_calls)
+        if passages and not run.capped:
+            found = await extract_citations(openai, question, run.output, passages)
+            citations = await verify_citations(pool, found)
 
     if run.capped:
         logger.warning(
@@ -775,49 +826,8 @@ async def run_agent_with_details(question: str) -> dict[str, Any]:
             AGENT_REQUEST_LIMIT,
             question,
         )
-    output_text = run.output.answer
+    output_text = run.output
     usage = run.usage
-
-    # Extract tool calls and return data.   
-    tool_calls: list[dict[str, Any]] = []
-    output_tool_names = {"final_result"}
-    call_map: dict[str, dict[str, Any]] = {}  
-
-    for msg in run.messages:   
-        if hasattr(msg, "parts"):
-            for part in msg.parts:
-                # The structured answer arrives as a call to an output tool: plumbing,
-                # not a retrieval step, so it is left out of the trace shown to users.
-                if getattr(part, "tool_name", None) in output_tool_names:
-                    continue
-                if isinstance(part, ToolCallPart):
-                    tool_data = {
-                        "tool_name": part.tool_name,
-                        "args": part.args if isinstance(part.args, dict) else {},
-                        "tool_call_id": getattr(part, "tool_call_id", None),
-                        "result": None,
-                    }
-                    if isinstance(part.args, str):
-                        try:
-                            tool_data["args"] = json.loads(part.args)
-                        except Exception:
-                            tool_data["args"] = {"raw": part.args}
-
-                    tool_calls.append(tool_data)
-                    if tool_data["tool_call_id"]:
-                        call_map[tool_data["tool_call_id"]] = tool_data
-                elif isinstance(part, ToolReturnPart):
-                    call_id = getattr(part, "tool_call_id", None)
-                    if call_id and call_id in call_map:
-                        call_map[call_id]["result"] = part.content
-                    elif tool_calls:
-                        for tc in reversed(tool_calls):
-                            if (
-                                tc["tool_name"] == part.tool_name
-                                and tc["result"] is None
-                            ):
-                                tc["result"] = part.content
-                                break
 
     input_tokens = getattr(usage, "input_tokens", 0) or 0
     output_tokens = getattr(usage, "output_tokens", 0) or 0

@@ -47,7 +47,11 @@ def _verify(citations):
 @needs_db
 def test_unknown_chunk_is_unverified():
     [result] = _verify(
-        [Citation(document_name=ABILITY, chunk_id=999, quote="anything")]
+        [
+            Citation(
+                document_name=ABILITY, chunk_id=999, quote="words found nowhere in it"
+            )
+        ]
     )
     assert result["verified"] is False
     assert result["chunk_id"] == 999
@@ -84,3 +88,36 @@ def test_format_unverified_citation_is_flagged():
         {"document_name": "X.txt", "chunk_id": 3, "quote": "made up", "verified": False}
     )
     assert line.startswith("⚠️ unverified · **X.txt**, chunk 3")
+
+
+FASTFOOD = "INTERNATIONALFASTFOODCORP_04_04_1997-EX-99-FRANCHISE AGREEMENT.txt"
+
+
+@needs_db
+def test_quote_from_another_chunk_of_same_contract_is_verified_and_repointed():
+    # The model read chunks 7-9 together and cited 8; the sentence is in chunk 7.
+    [result] = _verify(
+        [
+            Citation(
+                document_name=FASTFOOD,
+                chunk_id=8,
+                quote="BKC shall have the unrestricted right to enter the Franchised Restaurant",
+            )
+        ]
+    )
+    assert result["verified"] is True
+    assert result["chunk_id"] == 7
+
+
+@needs_db
+def test_quote_from_another_contract_is_not_verified():
+    [result] = _verify(
+        [
+            Citation(
+                document_name=ABILITY,
+                chunk_id=3,
+                quote="BKC shall have the unrestricted right to enter the Franchised Restaurant",
+            )
+        ]
+    )
+    assert result["verified"] is False
