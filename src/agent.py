@@ -16,6 +16,7 @@ from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 
 from src.database import database_connect, fetch_vector_search
+from src.hybrid import hybrid_contract_search
 from src.models import Deps
 from src.tracing import get_langfuse, observe
 
@@ -469,16 +470,13 @@ def get_agent() -> Agent:
             },
         ) as span:
             pool = context.deps.pool
-            params: list[Any] = [await _embed(context.deps.openai, search_query)]
-            conditions: list[str] = []
+            embedding_json = await _embed(context.deps.openai, search_query)
 
             if document_name:
                 resolved, problem = await _resolve_document(context, document_name)
                 if resolved is None:
                     return _retry_or_report(context, problem)
                 document_name = resolved
-                params.append(document_name)
-                conditions.append(f"document_name = ${len(params)}")
 
             if category:
                 # Validate & fuzzy-correct the LLM-provided category before querying
@@ -487,22 +485,15 @@ def get_agent() -> Agent:
                     logger.info(
                         'Category auto-corrected to "%s" via fuzzy matching', category
                     )
-                params.append(category)
-                conditions.append(f"${len(params)} = ANY(category)")
 
-            where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-            rows = await fetch_vector_search(
+            # Meaning (vector) and exact wording (full-text) rankings, blended.
+            rows = await hybrid_contract_search(
                 pool,
-                f"""
-                SELECT contract_id, document_name, chunk_id, page, text, category,
-                       (embedding <-> $1) AS distance
-                FROM contracts
-                {where_sql}
-                ORDER BY embedding <-> $1
-                LIMIT {RESULT_LIMIT}
-                """,
-                *params,
-                filtered=filter_active,
+                embedding_json,
+                search_query,
+                document_name=document_name,
+                category=category,
+                limit=RESULT_LIMIT,
             )
 
             logger.info(
@@ -550,9 +541,9 @@ def get_agent() -> Agent:
                     hint = "Nothing matched. Try different wording or fewer filters."
                 return _retry_or_report(context, hint)
 
-            return _weak_match_note(float(rows[0]["distance"])) + _format_contract_rows(
-                rows
-            )
+            # Blended order isn't distance order, so judge relevance by the closest row.
+            best = min(float(r["distance"]) for r in rows)
+            return _weak_match_note(best) + _format_contract_rows(rows)
 
     @agent.tool(retries=TOOL_RETRIES)
     async def list_contracts(

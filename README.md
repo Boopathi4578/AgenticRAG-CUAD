@@ -164,6 +164,8 @@ The Pydantic AI agent (`src/agent.py`) uses `gpt-4o-mini` and works in a loop: i
 
 **Self-correction.** When a tool finds nothing (filters too strict, unknown or ambiguous contract name, chunk out of range) it raises `ModelRetry` with a hint, so the model fixes its call — for example by relaxing a filter or picking one of the listed contracts. After `TOOL_RETRIES` (2) attempts the hint comes back as a normal `NO RESULTS:` result, so the run never fails. When the closest match is further than `WEAK_MATCH_DISTANCE` (1.25 L2), results are prefixed with a `LOW RELEVANCE` warning so the agent can say nothing relevant was found instead of answering from unrelated text.
 
+**Hybrid contract search.** `retrieve_contracts` blends two rankings with Reciprocal Rank Fusion (k = 60): the 30 nearest chunks by embedding and the 30 best full-text matches (`tsv` column, English stemming, `ts_rank_cd`; migration `003`). Exact wording such as party names and defined legal terms is found even when the embedding misses it; a query with no searchable words falls back to vector-only.
+
 **Filtered vector search.** Filtered queries run with `SET LOCAL hnsw.iterative_scan = strict_order` (pgvector ≥ 0.8), so a selective filter still returns a full page of nearest neighbours instead of whatever survived the first HNSW candidate list. The retrieval eval uses the same helper.
 
 Contract names and categories are cached in-process for 5 minutes. All tool calls are wrapped in **Langfuse observations** (`tool_*`); retries are recorded at `WARNING` level.

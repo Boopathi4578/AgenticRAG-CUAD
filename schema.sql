@@ -22,8 +22,11 @@ CREATE TABLE IF NOT EXISTS contracts (
     page INTEGER,
     text TEXT NOT NULL,
     embedding vector(1536),
+    -- Full-text form of `text` for keyword search (blended with vector search).
+    tsv tsvector GENERATED ALWAYS AS (to_tsvector('english', text)) STORED,
     UNIQUE (document_name, chunk_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_contracts_embedding ON contracts USING hnsw (embedding vector_l2_ops);
 CREATE INDEX IF NOT EXISTS idx_contracts_category ON contracts USING GIN (category);
+CREATE INDEX IF NOT EXISTS idx_contracts_tsv ON contracts USING GIN (tsv);
