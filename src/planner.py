@@ -292,6 +292,7 @@ async def run_planned_agent(question: str) -> dict[str, Any]:
         lf.set_current_trace_io(output={"clarification": decision.model_dump()})
         return {
             "output": decision.question,
+            "citations": [],
             "tool_calls": [],
             "usage": plan_usage,
             "plan": None,
@@ -310,6 +311,7 @@ async def run_planned_agent(question: str) -> dict[str, Any]:
         lf.set_current_trace_io(output={"answer": plan.direct_reply})
         return {
             "output": plan.direct_reply,
+            "citations": [],
             "tool_calls": [],
             "usage": plan_usage,
             "plan": plan.model_dump(),

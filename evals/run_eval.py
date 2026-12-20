@@ -79,7 +79,7 @@ from langfuse import Evaluation
 from langfuse.openai import AsyncOpenAI
 
 from evals import answer_cases, retrieval_cases, routing_cases
-from evals.answer_evaluators import quality_judge
+from evals.answer_evaluators import citation_check, quality_judge
 from evals.langfuse_datasets import EvalItem, sync_dataset
 from evals.metrics import make_retrieval_evaluator
 from evals.routing_evaluators import routing_evaluator, routing_run_scores
@@ -188,7 +188,7 @@ def make_retrieval_task(pool, bridge: _MainLoopBridge, k: int):
     return retrieval_task
 
 
-async def answer_task(*, item: Any, **kwargs: Any) -> Dict[str, str]:
+async def answer_task(*, item: Any, **kwargs: Any) -> Dict[str, Any]:
     """Run the full agent and return its answer plus the contract context it saw.
 
     run_agent_with_details is @observe-decorated, so the agent run, its tool
@@ -202,7 +202,11 @@ async def answer_task(*, item: Any, **kwargs: Any) -> Dict[str, str]:
         for tc in result.get("tool_calls", [])
         if tc.get("result") and tc.get("tool_name") in CONTRACT_TEXT_TOOLS
     )
-    return {"answer_text": result["output"], "retrieved_context": retrieved_context}
+    return {
+        "answer_text": result["output"],
+        "retrieved_context": retrieved_context,
+        "citations": result.get("citations", []),
+    }
 
 
 def _routing_output(
@@ -398,7 +402,7 @@ async def run_answer_eval(
         dataset_description=answer_cases.DATASET_DESCRIPTION,
         items=items,
         task=answer_task,
-        evaluators=[quality_judge],
+        evaluators=[quality_judge, citation_check],
         run_metadata={"limit_per_category": str(effective_limit)},
         use_langfuse=use_langfuse,
         concurrency=concurrency,

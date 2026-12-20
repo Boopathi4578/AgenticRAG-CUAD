@@ -180,3 +180,24 @@ async def quality_judge(
             comment=verdict.faithfulness_reason,
         ),
     ]
+
+
+async def citation_check(
+    *, output: Optional[Dict[str, Any]], **kwargs: Any
+) -> List[Evaluation]:
+    """Deterministic evaluator: share of the answer's citations whose quote was verified.
+
+    Verification happens in the agent (src/citations.py): a quote counts only if it
+    appears in the chunk it cites. Answers without citations score 0.
+    """
+    citations = (output or {}).get("citations") or []
+    if not citations:
+        return [Evaluation(name="citation_verified_rate", value=0.0, comment="no citations")]
+    verified = sum(1 for c in citations if c.get("verified"))
+    return [
+        Evaluation(
+            name="citation_verified_rate",
+            value=verified / len(citations),
+            comment=f"{verified}/{len(citations)} quotes found in the cited chunk",
+        )
+    ]

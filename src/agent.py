@@ -2,7 +2,6 @@ import difflib
 import json
 import logging
 import math
-import re
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -15,6 +14,7 @@ from langfuse.openai import AsyncOpenAI
 from pydantic_ai import Agent, ModelRetry, RunContext
 from pydantic_ai.messages import ToolCallPart, ToolReturnPart
 
+from src.citations import Answer, normalize_doc_name, verify_citations
 from src.database import database_connect, fetch_vector_search
 from src.hybrid import hybrid_contract_search
 from src.models import Deps
@@ -197,17 +197,6 @@ async def _document_names(pool: asyncpg.Pool) -> list[str]:
     return await _cached("contract_document_names", load)
 
 
-def _normalize_doc_name(name: str) -> str:
-    """Lower-cases a document name and keeps only its words.
-
-    "ACME_CORP_01_01_2020-EX-10-LICENSE AGREEMENT.txt" and the eval's short form
-    "ACME CORP 01 01 2020 EX 10 LICENSE AGREEMENT" both become
-    "acme corp 01 01 2020 ex 10 license agreement".
-    """
-    stem = re.sub(r"\.(txt|pdf)$", "", name.strip(), flags=re.IGNORECASE)
-    return " ".join(re.findall(r"[a-z0-9]+", stem.lower()))
-
-
 async def _match_documents(
     pool: asyncpg.Pool, name_query: str, limit: int
 ) -> list[tuple[str, float]]:
@@ -222,11 +211,11 @@ async def _match_documents(
            inside the name with its spaces removed, so "Lime Energy" finds
            "LIMEENERGYCO_...". Names scoring below 0.5 are dropped.
     """
-    query = _normalize_doc_name(name_query)
+    query = normalize_doc_name(name_query)
     if not query:
         return []
     names = await _document_names(pool)
-    normalized = {name: _normalize_doc_name(name) for name in names}
+    normalized = {name: normalize_doc_name(name) for name in names}
 
     exact = [name for name, norm in normalized.items() if norm == query]
     if exact:
@@ -315,8 +304,10 @@ before you answer.
   refers to definitions or sections you have not seen.
 
 ## Answering
-- Answer only from retrieved text. Cite contracts by document name and chunk (pages
-  are approximate).
+- Answer only from retrieved text. Pages are approximate.
+- Return the answer and, for every contract fact, a citation with the exact
+  document_name, chunk_id and a short verbatim quote from that chunk (copy the words;
+  use … to skip text). Product answers need no citations.
 - If a tool reports LOW RELEVANCE or NO RESULTS, say you could not find it rather than
   guessing.
 - If the question spans both sources, use both.
@@ -333,7 +324,12 @@ def get_agent() -> Agent:
     if _agent is not None:
         return _agent
 
-    agent = Agent("openai:gpt-4o-mini", deps_type=Deps, system_prompt=SYSTEM_PROMPT)
+    agent = Agent(
+        "openai:gpt-4o-mini",
+        deps_type=Deps,
+        output_type=Answer,
+        instructions=SYSTEM_PROMPT,
+    )
 
     @agent.tool(retries=TOOL_RETRIES)
     async def retrieve_products(
@@ -754,17 +750,23 @@ async def run_agent_with_details(question: str) -> dict[str, Any]:
         deps = Deps(openai=openai, pool=pool)
         agent_instance = get_agent()
         run_result = await agent_instance.run(question, deps=deps)
+        citations = await verify_citations(pool, run_result.output.citations)
 
-    output_text = run_result.output
+    output_text = run_result.output.answer
     usage = run_result.usage
 
     # Extract tool calls and return data.   
     tool_calls: list[dict[str, Any]] = []
+    output_tool_names = {"final_result"}
     call_map: dict[str, dict[str, Any]] = {}  
 
     for msg in run_result.all_messages():   
         if hasattr(msg, "parts"):
             for part in msg.parts:
+                # The structured answer arrives as a call to an output tool: plumbing,
+                # not a retrieval step, so it is left out of the trace shown to users.
+                if getattr(part, "tool_name", None) in output_tool_names:
+                    continue
                 if isinstance(part, ToolCallPart):
                     tool_data = {
                         "tool_name": part.tool_name,
@@ -825,6 +827,7 @@ async def run_agent_with_details(question: str) -> dict[str, Any]:
 
     return {
         "output": output_text,
+        "citations": citations,
         "tool_calls": tool_calls,
         "usage": usage_dict,
     }

@@ -38,6 +38,7 @@ from src.agent import (
 )
 from src.database import check_db_status, initialize_database
 from src.ingestion import build_contracts_db, build_search_db
+from src.citations import format_citation
 from src.planner import build_clarified_question, run_planned_agent
 
 
@@ -150,6 +151,18 @@ if "last_status_check" not in st.session_state:
 # Set when the planner asked a question: {"original": <user's request>, "clarification": {...}}
 if "pending_clarification" not in st.session_state:
     st.session_state.pending_clarification = None
+
+
+def render_citations(citations: list[dict[str, Any]]) -> None:
+    """Lists the answer's sources; quotes not found in the cited chunk are flagged."""
+    if not citations:
+        return
+    verified = sum(1 for c in citations if c.get("verified"))
+    with st.expander(
+        f"📎 Sources — {verified}/{len(citations)} quote(s) verified", expanded=False
+    ):
+        for citation in citations:
+            st.markdown(format_citation(citation))
 
 
 def render_plan(plan: dict[str, Any]) -> None:
@@ -392,6 +405,7 @@ with tab_chat:
     for msg_index, msg in enumerate(st.session_state.messages):
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            render_citations(msg.get("citations") or [])
             if msg.get("clarification"):
                 clar = msg["clarification"]
                 st.caption(f"❓ Needs clarification: {clar.get('reason', '')}")
@@ -511,6 +525,7 @@ with tab_chat:
                     st.rerun()
 
                 st.markdown(output_text)
+                render_citations(result.get("citations") or [])
                 if plan:
                     render_plan(plan)
 
@@ -564,6 +579,7 @@ with tab_chat:
                     {
                         "role": "assistant",
                         "content": output_text,
+                        "citations": result.get("citations") or [],
                         "tool_calls": tool_calls,
                         "plan": plan,
                         "usage": usage,
