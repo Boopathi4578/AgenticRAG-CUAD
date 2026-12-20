@@ -96,10 +96,17 @@ def _normalize_text(text: str) -> str:
     return " ".join(text.translate(_STRAIGHT_QUOTES).casefold().split())
 
 
+# A quote must carry enough words to be evidence on its own; the first part anchors it.
+MIN_QUOTE_WORDS = 4
+MIN_FIRST_PART_WORDS = 3
+
+
 def quote_in_text(quote: str, text: str) -> bool:
     """True if the quote appears in the text, ignoring case, quote style and line breaks.
 
-    A quote shortened with "..." or "…" passes only if every part appears.
+    A quote shortened with "..." or "…" passes only if its parts appear in that order,
+    each as whole words. Quotes under MIN_QUOTE_WORDS words, or whose first part has
+    under MIN_FIRST_PART_WORDS, are too slight to prove anything and never pass.
     """
     haystack = _normalize_text(text)
     segments = [
@@ -107,7 +114,21 @@ def quote_in_text(quote: str, text: str) -> bool:
         for part in re.split(r"\.\.\.|…", quote)
     ]
     segments = [s for s in segments if s]
-    return bool(segments) and all(s in haystack for s in segments)
+    if not segments:
+        return False
+    if len(segments[0].split()) < MIN_FIRST_PART_WORDS:
+        return False
+    if sum(len(s.split()) for s in segments) < MIN_QUOTE_WORDS:
+        return False
+    position = 0
+    for segment in segments:
+        match = re.compile(rf"(?<!\w){re.escape(segment)}(?!\w)").search(
+            haystack, position
+        )
+        if match is None:
+            return False
+        position = match.end()
+    return True
 
 
 async def verify_citations(

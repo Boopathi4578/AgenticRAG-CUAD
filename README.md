@@ -228,6 +228,9 @@ make migrate-history  # show full migration history
 Migrations live in `alembic/versions/`:
 - `001` — initial schema (products + contracts Stage 1)
 - `002` — Stage 2: adds `category TEXT[]`, `page`, GIN index, renames legacy columns
+- `003` — hybrid search: adds the generated `tsv` full-text column and its GIN index on `contracts`
+
+> **Existing databases must run `make migrate` after pulling this change.** Contract search reads the `tsv` column; on a database still at `002`, every `retrieve_contracts` call fails with `UndefinedColumnError`. New databases built from `schema.sql` already include it.
 
 ---
 

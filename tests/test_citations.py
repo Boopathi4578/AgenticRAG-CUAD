@@ -18,8 +18,23 @@ def test_curly_quotes_and_wrapping_verified():
 
 
 def test_ellipsis_segments_all_required():
-    assert quote_in_text("governed by … Illinois", TEXT) is True
-    assert quote_in_text("governed by ... Texas", TEXT) is False
+    assert quote_in_text("governed by the … Illinois", TEXT) is True
+    assert quote_in_text("governed by the ... Texas", TEXT) is False
+
+
+def test_segments_must_appear_in_order():
+    assert quote_in_text("the laws of Illinois … shall be governed by", TEXT) is False
+
+
+def test_trivial_quotes_rejected():
+    assert quote_in_text("e", TEXT) is False
+    assert quote_in_text("Illinois", TEXT) is False
+    # A short first part can't anchor a stitched quote.
+    assert quote_in_text("shall be … Illinois", TEXT) is False
+
+
+def test_partial_words_not_matched():
+    assert quote_in_text("overned by the laws", TEXT) is False
 
 
 def test_paraphrase_not_verified():
